@@ -314,7 +314,7 @@ const LANGS = [
 ];
 const L = Object.fromEntries(LANGS.map(([c,n,j,loc])=>[c,{n,j,loc}]));
 const DOCTOR = "ja";
-const APP_VER = "v11（12/18）";
+const APP_VER = "v12（12/18）";
 const PHRASES = [
   "こんにちは。担当医です。今日はどうされましたか？",
   "その症状はいつからありますか？",
@@ -399,10 +399,12 @@ function renderHeader(){
   $("ptLangName").textContent = curPt ? L[curPt]?.n || curPt : "";
   document.body.classList.toggle("face", !!cfg.face);
   const std = cfg.mode==="std";
-  $("ptMic").hidden = !std;
+  const ptPtt = !std && cfg.listen==="ptt";
+  $("ptMic").hidden = !(std || ptPtt);
   $("mainTxt").textContent = std ? (recOn==="dr" ? "聞き取り中…（タップで終了）" : "医師が話す（日本語）") : (cfg.listen==="ptt" ? (running ? "話し終わり" : "タップして話す") : (running ? "停止" : "通訳を開始"));
-  $("ptMicTxt").textContent = recOn==="pt" ? "Listening… tap to finish" : "Tap to speak" + (curPt && curPt!=="en" ? " · " + L[curPt].n : "");
-  $("ptMic").classList.toggle("on", recOn==="pt");
+  const ptOn = recOn==="pt" || (ptPtt && running && pttWho==="pt");
+  $("ptMicTxt").textContent = ptOn ? "Listening… tap when finished" : "Tap to speak" + (curPt && curPt!=="en" ? " · " + L[curPt].n : "");
+  $("ptMic").classList.toggle("on", ptOn);
   $("main").classList.toggle("on", running || recOn==="dr");
   $("cutBtn").hidden = !(running && cfg.mode!=="std" && !ptt);
   $("spkBtn").setAttribute("aria-pressed", String(!!cfg.spkOn));
@@ -603,7 +605,7 @@ function ensureCtx(){
 let running = false, media = null, actx = null, analyser = null, rec = null, chunks = [], timer = null;
 let segStart = 0, voiced = 0, lastVoice = 0, hadSpeech = false, floor = 0.01;
 const SENS = { low:{min:0.02,mul:3.5,add:0.006,frames:8}, normal:{min:0.01,mul:2.8,add:0.004,frames:6}, high:{min:0.005,mul:2.2,add:0.003,frames:4} };
-let ptt = false;
+let ptt = false, pttWho = null; // who pressed tap-to-talk: "pt" (patient button), "dr" (main button)
 const hist = []; // recent loudness, to learn the room's background noise
 function noiseFloor(){ if(hist.length < 20) return 0.004; const a = [...hist].sort((x,y)=>x-y); return a[Math.floor(a.length*0.15)]; }
 
@@ -620,7 +622,7 @@ function cut(send){
   if(!rec) return;
   const bufs = segBufs; segBufs = []; rec = null;
   const sr = actx ? actx.sampleRate : 48000;
-  if(send && bufs.length) transcribeAndTranslate(encodeWav(bufs, sr));
+  if(send && bufs.length) transcribeAndTranslate(encodeWav(bufs, sr), ptt ? (pttWho==="pt" ? false : pttWho==="dr" ? true : undefined) : undefined);
   else preroll = bufs.slice(-Math.ceil(0.5*sr/BUF));
   if(running && media) newRecorder();
 }
@@ -708,14 +710,14 @@ async function startAuto(){
   catch(e){ running = false; renderHeader(); toast("マイクを使用できません。Safariの設定でマイクを許可してください",4000); return; }
   live("聞き取り中… 医師・患者どちらが話しても大丈夫です");
 }
-async function pttStart(){
+async function pttStart(who){
   if(!cfg.kOai){ openSettings(); toast("自動モードには OpenAI APIキーが必要です（または標準モードへ）",4000); return; }
   if(!client){ openSettings(); toast("Anthropic APIキーを設定してください"); return; }
   stopSpeak();
-  ptt = true; running = true; micPaused = false; warnedSilent = false; renderHeader();
-  live("🎙 どうぞお話しください。終わったら「話し終わり」をタップ");
+  ptt = true; pttWho = who || null; running = true; micPaused = false; warnedSilent = false; renderHeader();
+  live(pttWho==="pt" ? "🎙 患者さんの声を聞き取り中…（Patient: please speak, then tap “Tap when finished”）" : "🎙 どうぞお話しください。終わったら「話し終わり」をタップ");
   try{ await openMic(); }
-  catch(e){ running = false; ptt = false; renderHeader(); toast("マイクを使用できません。Safariの設定でマイクを許可してください",4000); }
+  catch(e){ running = false; ptt = false; pttWho = null; renderHeader(); toast("マイクを使用できません。Safariの設定でマイクを許可してください",4000); }
 }
 function pttStop(){
   if(!running) return;
@@ -723,7 +725,7 @@ function pttStop(){
   hadSpeech = voiced >= 3;
   if(!hadSpeech) live("音声が入っていませんでした。もう一度どうぞ");
   closeMic(true);
-  ptt = false; setSession("auto"); renderHeader();
+  ptt = false; pttWho = null; setSession("auto"); renderHeader();
 }
 function stopAuto(){
   running = false; micPaused = false;
@@ -733,27 +735,32 @@ function stopAuto(){
 }
 
 let sttChain = Promise.resolve();
-function transcribeAndTranslate(blob){
-  // transcribe in parallel but keep output order
-  const p = transcribe(blob), my = epoch;
+function transcribeAndTranslate(blob, hintDoctor){
+  // transcribe in parallel but keep output order. hintDoctor: true = doctor, false = patient, undefined = detect
+  const p = transcribe(blob, hintDoctor), my = epoch;
   busy++;
   sttChain = sttChain.then(async ()=>{ try{
     const text = await p.catch(e=>{ live("⚠ 音声認識エラー（下に詳細）"); $("drNote").textContent = "⚠ 音声認識エラー: " + e.message; toast("音声認識エラー: " + e.message, 8000); return null; });
     if(text === null || my!==epoch) return;
-    if(text && !HALLU.test(text.trim())) { live("認識: " + text); await enqueue(text); }
+    if(text && !HALLU.test(text.trim())) { live("認識: " + text); await enqueue(text, hintDoctor); }
     else live("（聞き取れませんでした。もう一度お話しください）");
   } finally { busy--; lastActivity = Date.now(); } });
 }
-async function transcribe(blob){
+async function transcribe(blob, hintDoctor){
   live(`音声認識中…（${(blob.seconds||0).toFixed(1)}秒の音声）`);
-  return sttRequest(blob, cfg.kOai, cfg.sttModel);
+  // When we know who is speaking, tell the recogniser the language so a patient's English is not written down as Japanese.
+  const pl = curPt || (cfg.ptLang!=="auto" ? cfg.ptLang : null);
+  const lang = hintDoctor===true ? "ja" : hintDoctor===false && pl && pl!=="ja" ? pl : null;
+  return sttRequest(blob, cfg.kOai, cfg.sttModel, lang);
 }
 // One transcription call with errors explained in Japanese (shared by live use and the settings test)
-async function sttRequest(blob, key, model){
+async function sttRequest(blob, key, model, lang){
   const fd = new FormData();
   fd.append("file", blob, "segment.wav");
   fd.append("model", model);
-  fd.append("prompt", "外来診察での医師と患者の会話。Medical consultation between a doctor and a patient." + (cfg.dept?` ${cfg.dept}`:""));
+  // Neutral prompt: a Japanese prompt made the recogniser turn patients' English into Japanese.
+  fd.append("prompt", "Medical consultation in a clinic between a doctor and a patient who may speak different languages. Transcribe exactly what is said, in the language actually spoken. Do not translate." + (cfg.dept?` (${cfg.dept})`:""));
+  if(lang && /^[a-z]{2}$/.test(lang)) fd.append("language", lang);
   let r;
   try{ r = await fetch("https://api.openai.com/v1/audio/transcriptions", {method:"POST", headers:{Authorization:"Bearer "+key}, body:fd}); }
   catch(e){ throw new Error(`OpenAIに接続できませんでした（通信エラー: ${e.message}）。設定の「OpenAI 音声認識テスト」で原因を確認できます。VPN・コンテンツブロッカー・病院Wi-Fiの制限も確認してください`); }
@@ -893,7 +900,12 @@ $("main").onclick = ()=>{
   ptt = false;
   running ? stopAuto() : startAuto();
 };
-$("ptMic").onclick = ()=>{ unlockAudio(); startStd("pt"); };
+$("ptMic").onclick = ()=>{
+  unlockAudio();
+  if(cfg.mode==="std") return startStd("pt");
+  if(!running) ensureCtx();
+  running ? pttStop() : pttStart("pt");
+};
 $("kbBtn").onclick = ()=>{ $("typeRow").classList.toggle("show"); if($("typeRow").classList.contains("show")) $("typeIn").focus(); };
 $("typeRow").addEventListener("submit", e=>{ e.preventDefault(); unlockAudio(); const v=$("typeIn").value; $("typeIn").value=""; enqueue(v); });
 $("phrBtn").onclick = ()=>{ $("phrList").innerHTML = PHRASES.map((p,i)=>`<button type="button" data-i="${i}">${esc(p)}</button>`).join(""); $("phrDlg").showModal(); };
@@ -906,7 +918,7 @@ function drHint(){
 }
 // stop listening without sending what was being recorded
 function abortListening(){
-  if(running){ running = false; ptt = false; micPaused = false; closeMic(false); setSession("auto"); }
+  if(running){ running = false; ptt = false; pttWho = null; micPaused = false; closeMic(false); setSession("auto"); }
   if(recOn){ try{ sr?.abort(); }catch{} recOn = null; }
 }
 function wipeAll(msg, keepMic){
