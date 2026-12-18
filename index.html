@@ -164,6 +164,7 @@ label.c input{width:22px;height:22px}
       <button class="tool" id="phrBtn" aria-label="定型文"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>定型文</button>
       <button id="main"><span class="dot"></span><span id="mainTxt">通訳を開始</span></button>
       <button class="tool" id="kbBtn" aria-label="文字入力"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>入力</button>
+      <button class="tool" id="cutBtn" hidden aria-label="ここで区切って翻訳"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>区切る</button>
       <button class="tool" id="logBtn" aria-label="会話履歴"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 8v4l3 2"/><circle cx="12" cy="12" r="9"/></svg>履歴</button>
     </div>
     <form class="row" id="typeRow">
@@ -384,6 +385,7 @@ function renderHeader(){
   $("ptMicTxt").textContent = recOn==="pt" ? "Listening… tap to finish" : "Tap to speak" + (curPt && curPt!=="en" ? " · " + L[curPt].n : "");
   $("ptMic").classList.toggle("on", recOn==="pt");
   $("main").classList.toggle("on", running || recOn==="dr");
+  $("cutBtn").hidden = !(running && cfg.mode!=="std"); $("kbBtn").hidden = !$("cutBtn").hidden;
   $("spkBtn").setAttribute("aria-pressed", String(!!cfg.spkOn));
   $("ptSay").hidden = !(lastPt && panelFromDoctor===true); $("drSay").hidden = !(lastDr && panelFromDoctor===false);
   $("ptSay").classList.toggle("on", sayWho==="pt"); $("drSay").classList.toggle("on", sayWho==="dr");
@@ -583,31 +585,44 @@ function ensureCtx(){
 }
 let running = false, media = null, actx = null, analyser = null, rec = null, chunks = [], timer = null;
 let segStart = 0, voiced = 0, lastVoice = 0, hadSpeech = false, floor = 0.01;
+const hist = []; // recent loudness, to learn the room's background noise
+function noiseFloor(){ if(hist.length < 20) return 0.004; const a = [...hist].sort((x,y)=>x-y); return a[Math.floor(a.length*0.15)]; }
 
-function mimeType(){
-  for(const t of ["audio/mp4","audio/webm;codecs=opus","audio/webm","audio/ogg"]) if(window.MediaRecorder && MediaRecorder.isTypeSupported(t)) return t;
-  return "";
-}
+// Audio is captured straight from the audio graph and saved as WAV. (iPhone's MediaRecorder can hand back
+// empty or broken files when a recording is stopped and the next one started right away.)
+let proc = null, sink = null, segBufs = [], preroll = [];
+const BUF = 4096;
 function newRecorder(){
-  const mt = mimeType();
-  rec = new MediaRecorder(media, mt?{mimeType:mt}:undefined);
-  const mine = chunks = [];
-  rec.ondataavailable = e => { if(e.data && e.data.size) mine.push(e.data); };
-  rec.start();
+  rec = true;
+  segBufs = preroll; preroll = [];       // keep a little audio from just before speech started
   segStart = performance.now(); voiced = 0; hadSpeech = false;
 }
 function cut(send){
-  const r = rec, myChunks = chunks;
-  if(!r) return;
-  r.onstop = () => {
-    if(send && myChunks.length){
-      const blob = new Blob(myChunks, {type: r.mimeType || "audio/mp4"});
-      transcribeAndTranslate(blob);
-    }
-  };
-  try{ r.stop(); }catch{}
-  rec = null;
+  if(!rec) return;
+  const bufs = segBufs; segBufs = []; rec = null;
+  const sr = actx ? actx.sampleRate : 48000;
+  if(send && bufs.length) transcribeAndTranslate(encodeWav(bufs, sr));
+  else preroll = bufs.slice(-Math.ceil(0.5*sr/BUF));
   if(running && media) newRecorder();
+}
+function encodeWav(bufs, inRate){
+  const len = bufs.reduce((n,b)=>n+b.length, 0), all = new Float32Array(len);
+  let o = 0; for(const b of bufs){ all.set(b,o); o += b.length; }
+  const outRate = 16000, ratio = inRate/outRate, n = Math.floor(len/ratio);
+  const dv = new DataView(new ArrayBuffer(44 + n*2));
+  const str = (off,t)=>{ for(let i=0;i<t.length;i++) dv.setUint8(off+i, t.charCodeAt(i)); };
+  str(0,"RIFF"); dv.setUint32(4,36+n*2,true); str(8,"WAVE"); str(12,"fmt "); dv.setUint32(16,16,true);
+  dv.setUint16(20,1,true); dv.setUint16(22,1,true); dv.setUint32(24,outRate,true); dv.setUint32(28,outRate*2,true);
+  dv.setUint16(32,2,true); dv.setUint16(34,16,true); str(36,"data"); dv.setUint32(40,n*2,true);
+  for(let i=0;i<n;i++){
+    const a = Math.floor(i*ratio), z = Math.min(len, Math.floor((i+1)*ratio));
+    let sum = 0; for(let j=a;j<z;j++) sum += all[j];
+    const v = Math.max(-1, Math.min(1, sum/Math.max(1,z-a)));
+    dv.setInt16(44+i*2, v<0 ? v*0x8000 : v*0x7fff, true);
+  }
+  const blob = new Blob([dv], {type:"audio/wav"});
+  blob.seconds = len/inRate;
+  return blob;
 }
 async function openMic(){
   media = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
@@ -616,8 +631,12 @@ async function openMic(){
   srcNode = actx.createMediaStreamSource(media);
   analyser = actx.createAnalyser(); analyser.fftSize = 1024;
   srcNode.connect(analyser);
+  proc = actx.createScriptProcessor(BUF, 1, 1);
+  proc.onaudioprocess = e => { if(rec) segBufs.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+  sink = actx.createGain(); sink.gain.value = 0;   // the processor only runs while connected to the output
+  srcNode.connect(proc); proc.connect(sink); sink.connect(actx.destination);
   try{ await actx.resume(); }catch{}
-  peak = 0; openedAt = performance.now(); floor = 0.005;
+  peak = 0; openedAt = performance.now(); floor = 0.005; hist.length = 0;
   $("meter").hidden = false;
   newRecorder();
   const buf = new Float32Array(analyser.fftSize);
@@ -635,13 +654,14 @@ async function openMic(){
       live("⚠ マイクの音が届いていません。画面をタップするか、一度停止して再開してください");
     }
     if(speaking || speechSynthesis.speaking){ if(hadSpeech||now-segStart>500) cut(false); return; }
-    const isVoice = rms > Math.max(0.006, floor*2.5);
-    if(!isVoice) floor = floor*0.97 + rms*0.03;
+    hist.push(rms); if(hist.length > 100) hist.shift();   // last 5 s
+    floor = noiseFloor();
+    const isVoice = rms > Math.max(0.006, floor*2.2 + 0.003);
     $("main").classList.toggle("voice", isVoice);
-    if(isVoice){ voiced++; lastVoice = now; if(voiced>=5) hadSpeech = true; }
+    if(isVoice){ voiced++; lastVoice = now; if(voiced>=5 && !hadSpeech){ hadSpeech = true; live("🎙 話し声を検出しています…"); } }
     const silence = now - lastVoice;
     if(hadSpeech && silence > cfg.silence) cut(true);
-    else if(hadSpeech && now - segStart > 25000) cut(true);
+    else if(hadSpeech && now - segStart > 15000) cut(true);
     else if(!hadSpeech && now - segStart > 8000) cut(false);
   }, 50);
 }
@@ -650,8 +670,9 @@ function closeMic(send){
   const m = media; media = null;          // so cut() does not start a new recorder
   if(rec) cut(!!send && hadSpeech);
   m?.getTracks().forEach(t=>t.stop());
-  try{ srcNode?.disconnect(); }catch{}
-  srcNode = null; analyser = null;
+  try{ srcNode?.disconnect(); proc?.disconnect(); sink?.disconnect(); }catch{}
+  if(proc) proc.onaudioprocess = null;
+  srcNode = null; analyser = null; proc = null; sink = null; preroll = [];
   $("meter").hidden = true;
   $("main").classList.remove("voice");
 }
@@ -675,19 +696,25 @@ function transcribeAndTranslate(blob){
   // transcribe in parallel but keep output order
   const p = transcribe(blob);
   sttChain = sttChain.then(async ()=>{
-    const text = await p.catch(e=>{ live("音声認識エラー: " + e.message); return ""; });
+    const text = await p.catch(e=>{ live("⚠ 音声認識エラー: " + e.message); toast("音声認識エラー: " + e.message, 8000); return null; });
+    if(text === null) return;
     if(text && !HALLU.test(text.trim())) { live("認識: " + text); await enqueue(text); }
+    else live("（聞き取れませんでした。もう一度お話しください）");
   });
 }
 async function transcribe(blob){
-  live("音声認識中…");
-  const ext = (blob.type.includes("webm")?"webm":blob.type.includes("ogg")?"ogg":"mp4");
+  live(`音声認識中…（${(blob.seconds||0).toFixed(1)}秒の音声）`);
   const fd = new FormData();
-  fd.append("file", blob, "segment." + ext);
+  fd.append("file", blob, "segment.wav");
   fd.append("model", cfg.sttModel);
   fd.append("prompt", "外来診察での医師と患者の会話。Medical consultation between a doctor and a patient." + (cfg.dept?` ${cfg.dept}`:""));
   const r = await fetch("https://api.openai.com/v1/audio/transcriptions", {method:"POST", headers:{Authorization:"Bearer "+cfg.kOai}, body:fd});
-  if(!r.ok){ throw new Error(r.status===401?"OpenAI APIキーが無効です":`HTTP ${r.status}`); }
+  if(!r.ok){
+    const j = await r.json().catch(()=>({}));
+    const m = j?.error?.message || "";
+    const ja = r.status===401 ? "OpenAI APIキーが無効です" : r.status===429 ? (/quota|billing/i.test(m) ? "OpenAIのクレジット残高が不足しています（platform.openai.com の Billing）" : "OpenAIの利用上限・混雑") : r.status===400 ? "音声データを処理できませんでした" : r.status===404 ? "音声認識モデルが使えません（設定でwhisper-1を試してください）" : "";
+    throw new Error(`${ja?ja+"／":""}HTTP ${r.status} ${m}`.slice(0,200));
+  }
   const j = await r.json();
   return (j.text||"").trim();
 }
@@ -770,6 +797,7 @@ $("testOai").onclick = async ()=>{
     else { const j = await r.json().catch(()=>({})); testOut(`❌ OpenAI 接続失敗 HTTP ${r.status}: ${j?.error?.message||""}${hint?"\n⚠ "+hint:""}`); }
   }catch(e){ testOut("❌ OpenAI に接続できません: " + e.message); }
 };
+$("cutBtn").onclick = ()=>{ if(running && rec){ const had = voiced > 0; cut(had); live(had ? "区切りました。音声認識中…" : "まだ音声がありません"); } };
 $("spkBtn").onclick = ()=>{ unlockAudio(); cfg.spkOn = !cfg.spkOn; saveCfg(); if(!cfg.spkOn) stopSpeak(); renderHeader(); toast(cfg.spkOn?"自動読み上げ ON":"自動読み上げ OFF"); };
 $("ptSay").onclick = ()=>replay("pt");
 $("drSay").onclick = ()=>replay("dr");
