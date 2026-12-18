@@ -184,7 +184,7 @@ label.c input{width:22px;height:22px}
 
 <dialog id="setDlg">
   <form method="dialog" class="dlg" id="setForm">
-    <h2>設定 <button class="icon" value="cancel" aria-label="閉じる">✕</button></h2>
+    <h2><span>設定 <small id="ver" style="font-weight:400;font-size:12px;color:var(--mute)"></small></span> <button class="icon" value="cancel" aria-label="閉じる">✕</button></h2>
     <div class="body">
       <div>
         <div style="font-weight:600;font-size:14px;margin-bottom:6px">音声認識モード</div>
@@ -314,6 +314,7 @@ const LANGS = [
 ];
 const L = Object.fromEntries(LANGS.map(([c,n,j,loc])=>[c,{n,j,loc}]));
 const DOCTOR = "ja";
+const APP_VER = "v8（12/18）";
 const PHRASES = [
   "こんにちは。担当医です。今日はどうされましたか？",
   "その症状はいつからありますか？",
@@ -636,7 +637,7 @@ function encodeWav(bufs, inRate){
     const v = Math.max(-1, Math.min(1, sum/Math.max(1,z-a)));
     dv.setInt16(44+i*2, v<0 ? v*0x8000 : v*0x7fff, true);
   }
-  const blob = new Blob([dv], {type:"audio/wav"});
+  const blob = new Blob([dv.buffer], {type:"audio/wav"});
   blob.seconds = len/inRate;
   return blob;
 }
@@ -752,7 +753,7 @@ async function sttRequest(blob, key, model){
   fd.append("prompt", "外来診察での医師と患者の会話。Medical consultation between a doctor and a patient." + (cfg.dept?` ${cfg.dept}`:""));
   let r;
   try{ r = await fetch("https://api.openai.com/v1/audio/transcriptions", {method:"POST", headers:{Authorization:"Bearer "+key}, body:fd}); }
-  catch(e){ throw new Error(`OpenAIに接続できませんでした（通信エラー: ${e.message}）。電波状況、または機内モード・VPN・コンテンツブロッカーを確認してください`); }
+  catch(e){ throw new Error(`OpenAIに接続できませんでした（通信エラー: ${e.message}）。設定の「OpenAI 音声認識テスト」で原因を確認できます。VPN・コンテンツブロッカー・病院Wi-Fiの制限も確認してください`); }
   if(!r.ok){
     const j = await r.json().catch(()=>({}));
     const m = j?.error?.message || "", code = j?.error?.code || "";
@@ -845,6 +846,12 @@ $("testOai").onclick = async ()=>{
   const hint = keyHint(k,"oai");
   const lines = [`キー: ${k.length}文字（${k.slice(0,8)}…${k.slice(-4)}）${hint?"\n⚠ "+hint:""}`];
   testOut(lines.join("\n") + "\nテスト中…");
+  // step 1: can this browser reach OpenAI at all?
+  try{
+    const r = await fetch("https://api.openai.com/v1/models", {headers:{Authorization:"Bearer "+k}});
+    lines.push(r.ok ? "✅ OpenAIへの接続: 成功" : `⚠ OpenAIへの接続: HTTP ${r.status} ${(await r.json().catch(()=>({})))?.error?.message||""}`);
+  }catch(e){ lines.push(`❌ OpenAIへの接続: 失敗（${e.message}）→ この端末・回線からOpenAIに届いていません`); }
+  testOut(lines.join("\n") + "\nテスト中…");
   // a real transcription request with 1 second of test tone checks key, permissions, balance and model together
   const tone = new Float32Array(16000); for(let i=0;i<tone.length;i++) tone[i] = 0.2*Math.sin(2*Math.PI*440*i/16000);
   const wav = encodeWav([tone], 16000);
@@ -896,6 +903,7 @@ if("speechSynthesis" in window){ speechSynthesis.getVoices(); speechSynthesis.on
 
 // ---------- boot ----------
 renderLangs(); makeClient(); renderHeader();
+$("ver").textContent = APP_VER;
 if(cfg.mode==="std"){ $("drBig").textContent = "「医師が話す」または患者側の「Tap to speak」を押して話してください。"; }
 if(!cfg.kAnt) setTimeout(openSettings, 300);
 if("serviceWorker" in navigator && location.protocol==="https:") navigator.serviceWorker.register("sw.js").catch(()=>{});
