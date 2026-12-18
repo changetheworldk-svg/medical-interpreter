@@ -199,7 +199,7 @@ label.c input{width:22px;height:22px}
       </label>
       <div class="row" style="justify-content:flex-start;flex-wrap:wrap">
         <button type="button" class="btn" id="testAnt">Anthropic 接続テスト</button>
-        <button type="button" class="btn" id="testOai">OpenAI 接続テスト</button>
+        <button type="button" class="btn" id="testOai">OpenAI 音声認識テスト</button>
       </div>
       <div class="warn" id="testOut" hidden></div>
       <label class="f">OpenAI APIキー（自動モードの音声認識・言語判別）
@@ -742,16 +742,29 @@ function transcribeAndTranslate(blob){
 }
 async function transcribe(blob){
   live(`音声認識中…（${(blob.seconds||0).toFixed(1)}秒の音声）`);
+  return sttRequest(blob, cfg.kOai, cfg.sttModel);
+}
+// One transcription call with errors explained in Japanese (shared by live use and the settings test)
+async function sttRequest(blob, key, model){
   const fd = new FormData();
   fd.append("file", blob, "segment.wav");
-  fd.append("model", cfg.sttModel);
+  fd.append("model", model);
   fd.append("prompt", "外来診察での医師と患者の会話。Medical consultation between a doctor and a patient." + (cfg.dept?` ${cfg.dept}`:""));
-  const r = await fetch("https://api.openai.com/v1/audio/transcriptions", {method:"POST", headers:{Authorization:"Bearer "+cfg.kOai}, body:fd});
+  let r;
+  try{ r = await fetch("https://api.openai.com/v1/audio/transcriptions", {method:"POST", headers:{Authorization:"Bearer "+key}, body:fd}); }
+  catch(e){ throw new Error(`OpenAIに接続できませんでした（通信エラー: ${e.message}）。電波状況、または機内モード・VPN・コンテンツブロッカーを確認してください`); }
   if(!r.ok){
     const j = await r.json().catch(()=>({}));
-    const m = j?.error?.message || "";
-    const ja = r.status===401 ? "OpenAI APIキーが無効です" : r.status===429 ? (/quota|billing/i.test(m) ? "OpenAIのクレジット残高が不足しています（platform.openai.com の Billing）" : "OpenAIの利用上限・混雑") : r.status===400 ? "音声データを処理できませんでした" : r.status===404 ? "音声認識モデルが使えません（設定でwhisper-1を試してください）" : "";
-    throw new Error(`${ja?ja+"／":""}HTTP ${r.status} ${m}`.slice(0,200));
+    const m = j?.error?.message || "", code = j?.error?.code || "";
+    const ja =
+      /scope|permission/i.test(m) ? "このキーに音声認識の権限がありません。OpenAIの「API keys」で権限を「All」にしたキーを作り直してください" :
+      r.status===401 ? "OpenAI APIキーが無効です（入力ミス・削除済み）" :
+      code==="insufficient_quota" || /quota|billing/i.test(m) ? "OpenAIの残高が使えない状態です。入金直後は反映まで数分〜数十分かかることがあります。また、キーを作ったProject/Organizationと入金先が同じか確認してください" :
+      r.status===429 ? "OpenAIの利用上限・混雑（少し待って再試行）" :
+      r.status===403 ? "このキーではこの機能を使えません（地域・組織の制限、または権限不足）" :
+      r.status===404 || /model/i.test(m) ? `音声認識モデル「${model}」が使えません。設定でwhisper-1に変えてください` :
+      r.status===400 ? "音声データを処理できませんでした" : "";
+    throw new Error(`${ja?ja+"／":""}HTTP ${r.status} ${code} ${m}`.trim().slice(0,320));
   }
   const j = await r.json();
   return (j.text||"").trim();
@@ -830,12 +843,20 @@ $("testAnt").onclick = async ()=>{
 $("testOai").onclick = async ()=>{
   const k = cleanKey($("kOai").value); $("kOai").value = k;
   const hint = keyHint(k,"oai");
-  testOut("テスト中…");
-  try{
-    const r = await fetch("https://api.openai.com/v1/models", {headers:{Authorization:"Bearer "+k}});
-    if(r.ok) testOut(`✅ OpenAI 接続成功（${k.length}文字）。「保存」を押してください。`);
-    else { const j = await r.json().catch(()=>({})); testOut(`❌ OpenAI 接続失敗 HTTP ${r.status}: ${j?.error?.message||""}${hint?"\n⚠ "+hint:""}`); }
-  }catch(e){ testOut("❌ OpenAI に接続できません: " + e.message); }
+  const lines = [`キー: ${k.length}文字（${k.slice(0,8)}…${k.slice(-4)}）${hint?"\n⚠ "+hint:""}`];
+  testOut(lines.join("\n") + "\nテスト中…");
+  // a real transcription request with 1 second of test tone checks key, permissions, balance and model together
+  const tone = new Float32Array(16000); for(let i=0;i<tone.length;i++) tone[i] = 0.2*Math.sin(2*Math.PI*440*i/16000);
+  const wav = encodeWav([tone], 16000);
+  for(const model of [$("sttModel").value, ...($("sttModel").value!=="whisper-1"?["whisper-1"]:[])]){
+    try{ await sttRequest(wav, k, model); lines.push(`✅ 音声認識（${model}）: 成功`); }
+    catch(e){ lines.push(`❌ 音声認識（${model}）: ${e.message}`); }
+    testOut(lines.join("\n"));
+    if(lines[lines.length-1].startsWith("✅")) break;
+  }
+  if(lines.some(l=>l.startsWith("✅ 音声認識（whisper-1）")) && $("sttModel").value!=="whisper-1"){ $("sttModel").value = "whisper-1"; lines.push("→ 音声認識モデルを whisper-1 に変更しました。「保存」を押してください。"); }
+  else if(lines.some(l=>l.startsWith("✅"))) lines.push("「保存」を押してください。");
+  testOut(lines.join("\n"));
 };
 $("cutBtn").onclick = ()=>{ if(running && rec){ const had = voiced > 0; cut(had); live(had ? "区切りました。音声認識中…" : "まだ音声がありません"); } };
 $("spkBtn").onclick = ()=>{ unlockAudio(); cfg.spkOn = !cfg.spkOn; saveCfg(); if(!cfg.spkOn) stopSpeak(); renderHeader(); toast(cfg.spkOn?"自動読み上げ ON":"自動読み上げ OFF"); };
