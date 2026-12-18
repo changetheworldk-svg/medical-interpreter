@@ -223,7 +223,20 @@ label.c input{width:22px;height:22px}
       <label class="c"><input type="checkbox" id="spkPt"> 医師の発言の翻訳を読み上げる（患者向け）</label>
       <label class="c"><input type="checkbox" id="spkDr"> 患者の発言の翻訳（日本語）を読み上げる</label>
       <label class="f">読み上げ速度 <input id="rate" type="range" min="0.6" max="1.3" step="0.05"></label>
-      <label class="f">無音で区切るまでの時間（自動モード）
+      <label class="f">聞き取り方（自動モード）
+        <select id="listen">
+          <option value="ptt">タップして話す（話す前後にボタンをタップ・雑音に強い）</option>
+          <option value="vad">ハンズフリー（話し終わりを自動検出・静かな部屋向け）</option>
+        </select>
+      </label>
+      <label class="f">話し声の感度（ハンズフリー時）
+        <select id="sens">
+          <option value="low">低（雑音が多い場所）</option>
+          <option value="normal">標準</option>
+          <option value="high">高（声が小さい人・静かな部屋）</option>
+        </select>
+      </label>
+      <label class="f">無音で区切るまでの時間（ハンズフリー時）
         <select id="silence">
           <option value="600">0.6秒（速い）</option>
           <option value="900">0.9秒（標準）</option>
@@ -331,8 +344,9 @@ const store = {
 };
 const cfg = Object.assign({
   mode:"auto", kAnt:"", kOai:"", sttModel:"gpt-4o-transcribe", dept:"",
-  fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, ptLang:"auto", face:false
+  fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, listen:"ptt", sens:"normal", ptLang:"auto", face:false
 }, store.get("cfg",{}));
+if(!(cfg.v>=3)){ cfg.listen = "ptt"; cfg.sens = "normal"; cfg.v = 3; store.set("cfg",cfg); } // v3: tap-to-talk default (noise)
 if(!(cfg.v>=2)){ cfg.spkDr = true; cfg.spkOn = true; cfg.v = 2; store.set("cfg",cfg); } // v2: read-aloud on by default
 cfg.kAnt = cleanKey(cfg.kAnt); cfg.kOai = cleanKey(cfg.kOai);
 let curPt = cfg.ptLang==="auto" ? null : cfg.ptLang; // detected/selected patient language
@@ -381,11 +395,11 @@ function renderHeader(){
   document.body.classList.toggle("face", !!cfg.face);
   const std = cfg.mode==="std";
   $("ptMic").hidden = !std;
-  $("mainTxt").textContent = std ? (recOn==="dr" ? "聞き取り中…（タップで終了）" : "医師が話す（日本語）") : (running ? "停止" : "通訳を開始");
+  $("mainTxt").textContent = std ? (recOn==="dr" ? "聞き取り中…（タップで終了）" : "医師が話す（日本語）") : (cfg.listen==="ptt" ? (running ? "話し終わり" : "タップして話す") : (running ? "停止" : "通訳を開始"));
   $("ptMicTxt").textContent = recOn==="pt" ? "Listening… tap to finish" : "Tap to speak" + (curPt && curPt!=="en" ? " · " + L[curPt].n : "");
   $("ptMic").classList.toggle("on", recOn==="pt");
   $("main").classList.toggle("on", running || recOn==="dr");
-  $("cutBtn").hidden = !(running && cfg.mode!=="std");
+  $("cutBtn").hidden = !(running && cfg.mode!=="std" && !ptt);
   $("spkBtn").setAttribute("aria-pressed", String(!!cfg.spkOn));
   $("ptSay").hidden = !(lastPt && panelFromDoctor===true); $("drSay").hidden = !(lastDr && panelFromDoctor===false);
   $("ptSay").classList.toggle("on", sayWho==="pt"); $("drSay").classList.toggle("on", sayWho==="dr");
@@ -585,6 +599,8 @@ function ensureCtx(){
 }
 let running = false, media = null, actx = null, analyser = null, rec = null, chunks = [], timer = null;
 let segStart = 0, voiced = 0, lastVoice = 0, hadSpeech = false, floor = 0.01;
+const SENS = { low:{min:0.02,mul:3.5,add:0.006,frames:8}, normal:{min:0.01,mul:2.8,add:0.004,frames:6}, high:{min:0.005,mul:2.2,add:0.003,frames:4} };
+let ptt = false;
 const hist = []; // recent loudness, to learn the room's background noise
 function noiseFloor(){ if(hist.length < 20) return 0.004; const a = [...hist].sort((x,y)=>x-y); return a[Math.floor(a.length*0.15)]; }
 
@@ -630,7 +646,10 @@ async function openMic(){
   ensureCtx();
   srcNode = actx.createMediaStreamSource(media);
   analyser = actx.createAnalyser(); analyser.fftSize = 1024;
-  srcNode.connect(analyser);
+  // detection listens only to the speech band, so air-conditioner hum and hiss count less
+  const hp = actx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 250;
+  const lp = actx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 3800;
+  srcNode.connect(hp); hp.connect(lp); lp.connect(analyser);
   proc = actx.createScriptProcessor(BUF, 1, 1);
   proc.onaudioprocess = e => { if(rec) segBufs.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
   sink = actx.createGain(); sink.gain.value = 0;   // the processor only runs while connected to the output
@@ -656,9 +675,11 @@ async function openMic(){
     if(speaking || speechSynthesis.speaking){ if(hadSpeech||now-segStart>500) cut(false); return; }
     hist.push(rms); if(hist.length > 100) hist.shift();   // last 5 s
     floor = noiseFloor();
-    const isVoice = rms > Math.max(0.006, floor*2.2 + 0.003);
+    const S = SENS[cfg.sens] || SENS.normal;
+    const isVoice = rms > Math.max(S.min, floor*S.mul + S.add);
     $("main").classList.toggle("voice", isVoice);
-    if(isVoice){ voiced++; lastVoice = now; if(voiced>=5 && !hadSpeech){ hadSpeech = true; live("🎙 話し声を検出しています…"); } }
+    if(ptt){ if(isVoice){ voiced++; lastVoice = now; } if(now - segStart > 60000) pttStop(); return; }
+    if(isVoice){ voiced++; lastVoice = now; if(voiced>=S.frames && !hadSpeech){ hadSpeech = true; live("🎙 話し声を検出しています…"); } }
     const silence = now - lastVoice;
     if(hadSpeech && silence > cfg.silence) cut(true);
     else if(hadSpeech && now - segStart > 15000) cut(true);
@@ -684,6 +705,23 @@ async function startAuto(){
   catch(e){ running = false; renderHeader(); toast("マイクを使用できません。Safariの設定でマイクを許可してください",4000); return; }
   live("聞き取り中… 医師・患者どちらが話しても大丈夫です");
 }
+async function pttStart(){
+  if(!cfg.kOai){ openSettings(); toast("自動モードには OpenAI APIキーが必要です（または標準モードへ）",4000); return; }
+  if(!client){ openSettings(); toast("Anthropic APIキーを設定してください"); return; }
+  stopSpeak();
+  ptt = true; running = true; micPaused = false; warnedSilent = false; renderHeader();
+  live("🎙 どうぞお話しください。終わったら「話し終わり」をタップ");
+  try{ await openMic(); }
+  catch(e){ running = false; ptt = false; renderHeader(); toast("マイクを使用できません。Safariの設定でマイクを許可してください",4000); }
+}
+function pttStop(){
+  if(!running) return;
+  running = false;
+  hadSpeech = voiced >= 3;
+  if(!hadSpeech) live("音声が入っていませんでした。もう一度どうぞ");
+  closeMic(true);
+  ptt = false; setSession("auto"); renderHeader();
+}
 function stopAuto(){
   running = false; micPaused = false;
   closeMic(true);
@@ -696,7 +734,7 @@ function transcribeAndTranslate(blob){
   // transcribe in parallel but keep output order
   const p = transcribe(blob);
   sttChain = sttChain.then(async ()=>{
-    const text = await p.catch(e=>{ live("⚠ 音声認識エラー: " + e.message); toast("音声認識エラー: " + e.message, 8000); return null; });
+    const text = await p.catch(e=>{ live("⚠ 音声認識エラー（下に詳細）"); $("drNote").textContent = "⚠ 音声認識エラー: " + e.message; toast("音声認識エラー: " + e.message, 8000); return null; });
     if(text === null) return;
     if(text && !HALLU.test(text.trim())) { live("認識: " + text); await enqueue(text); }
     else live("（聞き取れませんでした。もう一度お話しください）");
@@ -757,6 +795,7 @@ function openSettings(){
   $("fallbackLang").value = cfg.fallbackLang;
   $("spkPt").checked = cfg.spkPt; $("spkDr").checked = cfg.spkDr;
   $("rate").value = cfg.rate; $("silence").value = String(cfg.silence);
+  $("listen").value = cfg.listen; $("sens").value = cfg.sens;
   setModeSeg(cfg.mode);
   if(!$("setDlg").open) $("setDlg").showModal();
 }
@@ -770,7 +809,8 @@ $("setDlg").addEventListener("close", ()=>{
   Object.assign(cfg, {
     kAnt:cleanKey($("kAnt").value), kOai:cleanKey($("kOai").value), sttModel:$("sttModel").value,
     dept:$("dept").value.trim(), fallbackLang:$("fallbackLang").value,
-    spkPt:$("spkPt").checked, spkDr:$("spkDr").checked, rate:+$("rate").value, silence:+$("silence").value
+    spkPt:$("spkPt").checked, spkDr:$("spkDr").checked, rate:+$("rate").value, silence:+$("silence").value,
+    listen:$("listen").value, sens:$("sens").value
   });
   if(pendingMode!==cfg.mode){ if(running) stopAuto(); if(recOn) sr?.stop(); cfg.mode = pendingMode; }
   saveCfg(); makeClient(); renderHeader(); toast("保存しました");
@@ -814,6 +854,8 @@ $("main").onclick = ()=>{
   unlockAudio();
   if(cfg.mode!=="std" && !running) ensureCtx();
   if(cfg.mode==="std") return startStd("dr");
+  if(cfg.listen==="ptt") return running ? pttStop() : pttStart();
+  ptt = false;
   running ? stopAuto() : startAuto();
 };
 $("ptMic").onclick = ()=>{ unlockAudio(); startStd("pt"); };
