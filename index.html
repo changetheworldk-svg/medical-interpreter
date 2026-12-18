@@ -178,6 +178,7 @@ label.c input{width:22px;height:22px}
     <div class="big empty" id="drBig">「通訳を開始」を押して話してください。言語は自動で判別されます。</div>
     <div class="small" id="drSmall"></div>
     <div class="note" id="drNote"></div>
+    <div class="small" id="wipeIn" aria-live="off"></div>
     <button class="say" id="drSay" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg><span>読み上げ</span></button>
   </section>
 </div>
@@ -237,10 +238,11 @@ label.c input{width:22px;height:22px}
         </select>
       </label>
       <label class="f">会話の自動消去（最後の発言から）
-        <select id="wipeMin">
-          <option value="1">1分後</option>
-          <option value="2">2分後</option>
-          <option value="5">5分後</option>
+        <select id="wipeSec">
+          <option value="30">30秒後</option>
+          <option value="60">1分後</option>
+          <option value="120">2分後</option>
+          <option value="300">5分後</option>
         </select>
         <span>画面の表示・翻訳用の文脈をすべて消します。アプリを閉じた・画面を切り替えたときも即時消去します。</span>
       </label>
@@ -312,7 +314,7 @@ const LANGS = [
 ];
 const L = Object.fromEntries(LANGS.map(([c,n,j,loc])=>[c,{n,j,loc}]));
 const DOCTOR = "ja";
-const APP_VER = "v10（12/18）";
+const APP_VER = "v11（12/18）";
 const PHRASES = [
   "こんにちは。担当医です。今日はどうされましたか？",
   "その症状はいつからありますか？",
@@ -343,15 +345,16 @@ const store = {
 };
 const cfg = Object.assign({
   mode:"auto", kAnt:"", kOai:"", sttModel:"gpt-4o-transcribe", dept:"",
-  fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, listen:"ptt", sens:"normal", wipeMin:2, ptLang:"auto", face:false
+  fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, listen:"ptt", sens:"normal", wipeSec:60, ptLang:"auto", face:false
 }, store.get("cfg",{}));
-if(!(cfg.v>=3)){ cfg.listen = "ptt"; cfg.sens = "normal"; cfg.v = 3; store.set("cfg",cfg); } // v3: tap-to-talk default (noise)
-if(!(cfg.v>=2)){ cfg.spkDr = true; cfg.spkOn = true; cfg.v = 2; store.set("cfg",cfg); } // v2: read-aloud on by default
+if(!(cfg.v>=4)){ cfg.wipeSec = 60; delete cfg.wipeMin; cfg.v = Math.max(cfg.v||0,4); store.set("cfg",cfg); } // v4: seconds-based auto-wipe
+if(!(cfg.v>=3)){ cfg.listen = "ptt"; cfg.sens = "normal"; cfg.v = Math.max(cfg.v||0,3); store.set("cfg",cfg); } // v3: tap-to-talk default (noise)
+if(!(cfg.v>=2)){ cfg.spkDr = true; cfg.spkOn = true; cfg.v = Math.max(cfg.v||0,2); store.set("cfg",cfg); } // v2: read-aloud on by default
 cfg.kAnt = cleanKey(cfg.kAnt); cfg.kOai = cleanKey(cfg.kOai);
 let curPt = cfg.ptLang==="auto" ? null : cfg.ptLang; // detected/selected patient language
 // Short-lived context for the translator only: the last few utterances, in memory, never saved or shown.
 const ctx = [];
-let epoch = 0, lastActivity = Date.now();
+let epoch = 0, lastActivity = Date.now(), busy = 0;
 let client = null;
 
 const saveCfg = () => store.set("cfg",cfg);
@@ -443,7 +446,8 @@ function contextBlock(){
 let jobChain = Promise.resolve();
 function enqueue(text, hintDoctor){
   const my = epoch;
-  jobChain = jobChain.then(()=>{ if(my===epoch) return translate(text, hintDoctor); }).catch(()=>{});
+  busy++;
+  jobChain = jobChain.then(()=>{ if(my===epoch) return translate(text, hintDoctor); }).catch(()=>{}).finally(()=>{ busy--; lastActivity = Date.now(); });
   return jobChain;
 }
 
@@ -732,12 +736,13 @@ let sttChain = Promise.resolve();
 function transcribeAndTranslate(blob){
   // transcribe in parallel but keep output order
   const p = transcribe(blob), my = epoch;
-  sttChain = sttChain.then(async ()=>{
+  busy++;
+  sttChain = sttChain.then(async ()=>{ try{
     const text = await p.catch(e=>{ live("⚠ 音声認識エラー（下に詳細）"); $("drNote").textContent = "⚠ 音声認識エラー: " + e.message; toast("音声認識エラー: " + e.message, 8000); return null; });
     if(text === null || my!==epoch) return;
     if(text && !HALLU.test(text.trim())) { live("認識: " + text); await enqueue(text); }
     else live("（聞き取れませんでした。もう一度お話しください）");
-  });
+  } finally { busy--; lastActivity = Date.now(); } });
 }
 async function transcribe(blob){
   live(`音声認識中…（${(blob.seconds||0).toFixed(1)}秒の音声）`);
@@ -809,7 +814,7 @@ function openSettings(){
   $("fallbackLang").value = cfg.fallbackLang;
   $("spkPt").checked = cfg.spkPt; $("spkDr").checked = cfg.spkDr;
   $("rate").value = cfg.rate; $("silence").value = String(cfg.silence);
-  $("listen").value = cfg.listen; $("sens").value = cfg.sens; $("wipeMin").value = String(cfg.wipeMin);
+  $("listen").value = cfg.listen; $("sens").value = cfg.sens; $("wipeSec").value = String(cfg.wipeSec);
   setModeSeg(cfg.mode);
   if(!$("setDlg").open) $("setDlg").showModal();
 }
@@ -824,7 +829,7 @@ $("setDlg").addEventListener("close", ()=>{
     kAnt:cleanKey($("kAnt").value), kOai:cleanKey($("kOai").value), sttModel:$("sttModel").value,
     dept:$("dept").value.trim(), fallbackLang:$("fallbackLang").value,
     spkPt:$("spkPt").checked, spkDr:$("spkDr").checked, rate:+$("rate").value, silence:+$("silence").value,
-    listen:$("listen").value, sens:$("sens").value, wipeMin:+$("wipeMin").value
+    listen:$("listen").value, sens:$("sens").value, wipeSec:+$("wipeSec").value
   });
   if(pendingMode!==cfg.mode){ if(running) stopAuto(); if(recOn) sr?.stop(); cfg.mode = pendingMode; }
   saveCfg(); makeClient(); renderHeader();
@@ -904,8 +909,8 @@ function abortListening(){
   if(running){ running = false; ptt = false; micPaused = false; closeMic(false); setSession("auto"); }
   if(recOn){ try{ sr?.abort(); }catch{} recOn = null; }
 }
-function wipeAll(msg){
-  abortListening();
+function wipeAll(msg, keepMic){
+  if(!keepMic) abortListening();
   epoch++;                                   // in-flight transcriptions/translations are discarded
   ctx.length = 0; lastPt = null; lastDr = null; panelFromDoctor = null;
   stopSpeak();
@@ -917,15 +922,18 @@ function wipeAll(msg){
   renderHeader();
   live(msg || "消去しました");
   lastActivity = Date.now();
+  $("wipeIn").textContent = "";
 }
 $("wipeBtn").onclick = ()=>wipeAll("消去しました。次の方をどうぞ");
-// auto-wipe after the chosen idle time (not while someone is speaking or being read to)
+// Auto-wipe: counts from the last finished utterance. The countdown pauses only while someone is actually
+// talking, being transcribed/translated or read to; an open microphone alone does not keep text on screen.
 setInterval(()=>{
-  const idle = Date.now() - lastActivity;
-  if(!ctx.length && !lastPt && !lastDr) return;
-  if(running || recOn || speaking) { lastActivity = Date.now(); return; }
-  if(idle > (cfg.wipeMin||2)*60000) wipeAll("一定時間操作がなかったため会話を消去しました");
-}, 5000);
+  if(panelFromDoctor===null){ $("wipeIn").textContent = ""; return; }
+  if(busy > 0 || speaking || recOn || (running && hadSpeech)){ lastActivity = Date.now(); }
+  const left = Math.ceil(((cfg.wipeSec||60)*1000 - (Date.now() - lastActivity))/1000);
+  if(left <= 0){ wipeAll("一定時間たったため会話を消去しました", true); if(running) live(ptt ? "🎙 どうぞお話しください。終わったら「話し終わり」をタップ" : "聞き取り中…"); return; }
+  $("wipeIn").textContent = `🕒 ${left}秒後に自動消去`;
+}, 1000);
 document.addEventListener("pointerdown", ()=>{ if(running && actx && actx.state!=="running") actx.resume().catch(()=>{}); }, true);
 document.addEventListener("visibilitychange", ()=>{ if(document.hidden) wipeAll("アプリを離れたため会話を消去しました"); });
 addEventListener("pagehide", ()=>wipeAll());
