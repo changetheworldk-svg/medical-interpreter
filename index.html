@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>診察通訳</title>
+<meta name="description" content="外来診察用のリアルタイム医療通訳。音声から言語を自動判別して翻訳・読み上げします。">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="診察通訳">
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:light-dark(#ffffff,#0d1418);
+  --ink:light-dark(#0b1f2a,#e9f1f4);
+  --mute:light-dark(#5b6b74,#93a4ad);
+  --line:light-dark(#e3e8eb,#22313a);
+  --pt:light-dark(#1747c9,#1c3f9e);
+  --pt-ink:#ffffff;
+  --acc:#ff5a36;
+  --chip:light-dark(#f1f4f6,#18242b);
+}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,"Hiragino Sans","Hiragino Kaku Gothic ProN","Noto Sans JP",system-ui,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent}
+button,select,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none}
+:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+
+#app{height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr) auto minmax(0,1fr);padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+
+header{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line)}
+header h1{font-size:17px;margin:0;flex:1;letter-spacing:.02em}
+.chip{background:var(--chip);border-radius:999px;padding:8px 12px;font-size:14px;min-height:40px;display:inline-flex;align-items:center;gap:6px}
+.chip b{font-weight:700}
+.icon{width:44px;height:44px;display:grid;place-items:center;border-radius:12px}
+.icon svg{width:24px;height:24px}
+
+/* patient side */
+#patient{background:var(--pt);color:var(--pt-ink);display:flex;flex-direction:column;padding:14px 16px;gap:10px;transition:transform .3s}
+body.face #patient{transform:rotate(180deg)}
+.who{font-size:13px;opacity:.75;display:flex;justify-content:space-between;gap:8px}
+.big{font-size:clamp(22px,6.2vw,34px);line-height:1.3;font-weight:650;flex:1;overflow:auto;overscroll-behavior:contain;white-space:pre-wrap}
+.big.empty{opacity:.55;font-weight:500}
+.small{font-size:14px;opacity:.75;white-space:pre-wrap;max-height:4.5em;overflow:auto}
+.ptbtn{align-self:center;background:#fff;color:var(--pt);border-radius:999px;padding:12px 22px;font-weight:700;min-height:52px;display:flex;align-items:center;gap:8px}
+.ptbtn.on{background:var(--acc);color:#fff}
+
+/* doctor side */
+#doctor{display:flex;flex-direction:column;padding:14px 16px;gap:8px}
+#doctor .who{color:var(--mute);opacity:1}
+#doctor .small{color:var(--mute);opacity:1}
+.note{background:light-dark(#fff1ec,#3a1d15);color:light-dark(#9a2b10,#ffb39f);border-radius:10px;padding:8px 10px;font-size:14px}
+.note:empty{display:none}
+
+/* control bar */
+#bar{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-block:1px solid var(--line);background:var(--bg)}
+#live{font-size:14px;color:var(--mute);min-height:1.5em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
+.row{display:flex;gap:8px;align-items:center;justify-content:center}
+#main{flex:1;max-width:360px;min-height:56px;border-radius:16px;background:var(--ink);color:var(--bg);font-weight:700;font-size:17px;display:flex;align-items:center;justify-content:center;gap:10px}
+#main.on{background:var(--acc);color:#fff}
+#main .dot{width:12px;height:12px;border-radius:50%;background:currentColor}
+#main.on .dot{animation:pulse 1s infinite}
+#main.voice .dot{transform:scale(1.6)}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){#main.on .dot{animation:none}#patient{transition:none}}
+.tool{min-width:52px;min-height:52px;border-radius:14px;background:var(--chip);display:grid;place-items:center;font-size:12px;gap:0;padding:4px 6px}
+.tool svg{width:22px;height:22px}
+#typeRow{display:none}
+#typeRow.show{display:flex}
+#typeIn{flex:1;font-size:16px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);min-height:44px}
+.send{min-height:44px;padding:0 16px;border-radius:12px;background:var(--ink);color:var(--bg);font-weight:700}
+
+/* dialogs */
+dialog{border:0;border-radius:20px;padding:0;width:min(560px,94vw);max-height:88dvh;background:var(--bg);color:var(--ink);box-shadow:0 20px 60px rgba(0,0,0,.3)}
+dialog::backdrop{background:rgba(5,15,20,.5)}
+.dlg{display:flex;flex-direction:column;max-height:88dvh}
+.dlg h2{margin:0;font-size:18px;padding:16px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
+.dlg .body{padding:14px 18px;overflow:auto;display:flex;flex-direction:column;gap:14px}
+.dlg .foot{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:14px;font-weight:600}
+label.f span{font-weight:400;color:var(--mute);font-size:13px}
+label.f input,label.f select{font-size:16px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);min-height:44px}
+label.c{display:flex;gap:10px;align-items:center;font-size:15px;min-height:44px}
+label.c input{width:22px;height:22px}
+.btn{min-height:44px;padding:0 18px;border-radius:12px;background:var(--chip);font-weight:600}
+.btn.pri{background:var(--ink);color:var(--bg)}
+.warn{font-size:13px;color:var(--mute);background:var(--chip);border-radius:12px;padding:10px 12px}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.seg button{min-height:48px;border-radius:12px;background:var(--chip);font-weight:600;font-size:14px;padding:6px}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+
+.langs{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px}
+.langs button{min-height:56px;border-radius:14px;background:var(--chip);text-align:left;padding:8px 12px;display:flex;flex-direction:column;justify-content:center}
+.langs button b{font-size:17px}
+.langs button small{color:var(--mute);font-size:12px}
+.langs button[aria-pressed=true]{background:var(--pt);color:#fff}
+.langs button[aria-pressed=true] small{color:#dfe6ff}
+
+.phr{display:flex;flex-direction:column;gap:6px}
+.phr button{text-align:left;padding:12px 14px;border-radius:12px;background:var(--chip);min-height:48px;font-size:16px}
+
+#log{display:flex;flex-direction:column;gap:10px}
+.turn{border-left:4px solid var(--line);padding:4px 0 4px 10px}
+.turn.pt{border-color:var(--pt)}
+.turn.dr{border-color:var(--acc)}
+.turn .meta{font-size:12px;color:var(--mute)}
+.turn .o{font-size:14px;color:var(--mute)}
+.turn .t{font-size:16px}
+.empty-log{color:var(--mute);text-align:center;padding:20px}
+
+#toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw;z-index:10}
+#toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>診察通訳</h1>
+    <button class="chip" id="langChip" aria-label="患者の言語"><span id="langChipTxt">患者: 自動</span></button>
+    <button class="icon" id="faceBtn" aria-label="対面表示の切替" title="患者側を反転">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7 4v16M7 4l-3 3M7 4l3 3M17 20V4M17 20l-3-3M17 20l3-3"/></svg>
+    </button>
+    <button class="icon" id="setBtn" aria-label="設定">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    </button>
+  </header>
+
+  <section id="patient" aria-label="患者側">
+    <div class="who"><span id="ptWho">Doctor</span><span id="ptLangName"></span></div>
+    <div class="big empty" id="ptBig">Please speak. Your words will be translated for the doctor.</div>
+    <div class="small" id="ptSmall"></div>
+    <button class="ptbtn" id="ptMic" hidden><span>●</span><span id="ptMicTxt">Tap to speak</span></button>
+  </section>
+
+  <section id="bar" aria-label="操作">
+    <div id="live">準備できました</div>
+    <div class="row">
+      <button class="tool" id="phrBtn" aria-label="定型文"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>定型文</button>
+      <button id="main"><span class="dot"></span><span id="mainTxt">通訳を開始</span></button>
+      <button class="tool" id="kbBtn" aria-label="文字入力"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>入力</button>
+      <button class="tool" id="logBtn" aria-label="会話履歴"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 8v4l3 2"/><circle cx="12" cy="12" r="9"/></svg>履歴</button>
+    </div>
+    <form class="row" id="typeRow">
+      <input id="typeIn" placeholder="入力して翻訳（どの言語でも可）" autocomplete="off" enterkeyhint="send">
+      <button class="send" type="submit">翻訳</button>
+    </form>
+  </section>
+
+  <section id="doctor" aria-label="医師側">
+    <div class="who"><span id="drWho">患者さんの発言</span><span id="drLang"></span></div>
+    <div class="big empty" id="drBig">「通訳を開始」を押して話してください。言語は自動で判別されます。</div>
+    <div class="small" id="drSmall"></div>
+    <div class="note" id="drNote"></div>
+  </section>
+</div>
+
+<dialog id="setDlg">
+  <form method="dialog" class="dlg" id="setForm">
+    <h2>設定 <button class="icon" value="cancel" aria-label="閉じる">✕</button></h2>
+    <div class="body">
+      <div>
+        <div style="font-weight:600;font-size:14px;margin-bottom:6px">音声認識モード</div>
+        <div class="seg" id="modeSeg">
+          <button type="button" data-mode="auto">自動モード<br><small>言語自動判別・ハンズフリー</small></button>
+          <button type="button" data-mode="std">標準モード<br><small>iPhone内蔵・ボタンで話者指定</small></button>
+        </div>
+      </div>
+      <label class="f">Anthropic APIキー（翻訳・必須）
+        <input id="kAnt" type="password" autocomplete="off" placeholder="sk-ant-...">
+        <span>console.anthropic.com で発行。この端末内にのみ保存されます。</span>
+      </label>
+      <label class="f">OpenAI APIキー（自動モードの音声認識・言語判別）
+        <input id="kOai" type="password" autocomplete="off" placeholder="sk-...">
+        <span>platform.openai.com で発行。標準モードのみなら不要。</span>
+      </label>
+      <label class="f">音声認識モデル（自動モード）
+        <select id="sttModel">
+          <option value="gpt-4o-transcribe">gpt-4o-transcribe（高精度）</option>
+          <option value="gpt-4o-mini-transcribe">gpt-4o-mini-transcribe（低コスト）</option>
+          <option value="whisper-1">whisper-1</option>
+        </select>
+      </label>
+      <label class="f">診療科・場面（翻訳精度向上用、任意）
+        <input id="dept" placeholder="例: 内科外来、小児科、整形外科">
+      </label>
+      <label class="f">患者言語が不明なときの既定
+        <select id="fallbackLang"></select>
+      </label>
+      <label class="c"><input type="checkbox" id="spkPt"> 医師の発言の翻訳を読み上げる（患者向け）</label>
+      <label class="c"><input type="checkbox" id="spkDr"> 患者の発言の翻訳（日本語）を読み上げる</label>
+      <label class="f">読み上げ速度 <input id="rate" type="range" min="0.6" max="1.3" step="0.05"></label>
+      <label class="f">無音で区切るまでの時間（自動モード）
+        <select id="silence">
+          <option value="600">0.6秒（速い）</option>
+          <option value="900">0.9秒（標準）</option>
+          <option value="1300">1.3秒（ゆっくり話す人向け）</option>
+        </select>
+      </label>
+      <div class="warn">
+        ⚠ 機械翻訳は補助ツールです。インフォームド・コンセント、重大な告知、手術説明などは医療通訳者の利用を検討してください。<br>
+        ⚠ 音声・文字は翻訳のため Anthropic / OpenAI のAPIに送信されます。氏名・ID等の個人特定情報は話さないようにし、所属施設の規程を確認してください。会話履歴はこの画面を閉じると消去されます（端末に保存しません）。
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn" value="cancel">キャンセル</button>
+      <button class="btn pri" value="save" id="saveSet">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="langDlg">
+  <form method="dialog" class="dlg">
+    <h2><span>Which language do you speak?<br><small style="font-weight:400;font-size:13px">患者さんの言語（自動判別も可）</small></span><button class="icon" value="cancel" aria-label="閉じる">✕</button></h2>
+    <div class="body"><div class="langs" id="langGrid"></div></div>
+  </form>
+</dialog>
+
+<dialog id="phrDlg">
+  <form method="dialog" class="dlg">
+    <h2>定型文（タップで翻訳・読み上げ）<button class="icon" value="cancel" aria-label="閉じる">✕</button></h2>
+    <div class="body"><div class="phr" id="phrList"></div></div>
+  </form>
+</dialog>
+
+<dialog id="logDlg">
+  <form method="dialog" class="dlg">
+    <h2>会話履歴 <button class="icon" value="cancel" aria-label="閉じる">✕</button></h2>
+    <div class="body"><div id="log"></div></div>
+    <div class="foot">
+      <button class="btn" type="button" id="clearLog">消去</button>
+      <button class="btn pri" type="button" id="copyLog">カルテ用にコピー</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" role="status"></div>
+
+<script type="module">
+import Anthropic from "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.16.0/+esm";
+
+{
+// ---------- data ----------
+const LANGS = [
+  ["auto","自動判別","Auto detect",""],
+  ["en","English","英語","en-US"],
+  ["zh","中文","中国語","zh-CN"],
+  ["ko","한국어","韓国語","ko-KR"],
+  ["vi","Tiếng Việt","ベトナム語","vi-VN"],
+  ["tl","Tagalog / Filipino","タガログ語","fil-PH"],
+  ["pt","Português","ポルトガル語","pt-BR"],
+  ["es","Español","スペイン語","es-ES"],
+  ["ne","नेपाली","ネパール語","ne-NP"],
+  ["id","Bahasa Indonesia","インドネシア語","id-ID"],
+  ["th","ไทย","タイ語","th-TH"],
+  ["my","မြန်မာ","ミャンマー語","my-MM"],
+  ["hi","हिन्दी","ヒンディー語","hi-IN"],
+  ["fr","Français","フランス語","fr-FR"],
+  ["de","Deutsch","ドイツ語","de-DE"],
+  ["ru","Русский","ロシア語","ru-RU"],
+  ["uk","Українська","ウクライナ語","uk-UA"],
+  ["ar","العربية","アラビア語","ar-SA"],
+  ["bn","বাংলা","ベンガル語","bn-BD"],
+  ["si","සිංහල","シンハラ語","si-LK"],
+  ["mn","Монгол","モンゴル語","mn-MN"],
+  ["it","Italiano","イタリア語","it-IT"],
+  ["ja","日本語","日本語","ja-JP"],
+];
+const L = Object.fromEntries(LANGS.map(([c,n,j,loc])=>[c,{n,j,loc}]));
+const DOCTOR = "ja";
+const PHRASES = [
+  "こんにちは。担当医です。今日はどうされましたか？",
+  "その症状はいつからありますか？",
+  "痛いところを指で示してください。",
+  "痛みの強さを0から10で教えてください。0は痛みなし、10は想像できる最悪の痛みです。",
+  "熱はありますか？何度ありましたか？",
+  "薬や食べ物のアレルギーはありますか？",
+  "今、飲んでいる薬はありますか？お薬手帳や薬の写真があれば見せてください。",
+  "持病や、これまでにかかった大きな病気、手術はありますか？",
+  "妊娠している可能性はありますか？",
+  "診察します。服を少し上げてください。",
+  "大きく息を吸って、吐いてください。",
+  "ベッドに仰向けに横になってください。",
+  "血液検査をします。",
+  "レントゲンを撮ります。",
+  "お薬を出します。1日3回、食後に飲んでください。",
+  "症状が悪化したり、息が苦しくなったら、すぐに受診してください。",
+  "何か質問はありますか？",
+  "お大事にしてください。",
+];
+const HALLU = /^(ご視聴ありがとうございました|ありがとうございました。?|thank you\.?|thanks for watching!?|字幕.*|\.+|…+)$/i;
+
+// ---------- state ----------
+const $ = id => document.getElementById(id);
+const store = {
+  get(k,d){try{const v=localStorage.getItem("mi_"+k);return v==null?d:JSON.parse(v)}catch{return d}},
+  set(k,v){try{localStorage.setItem("mi_"+k,JSON.stringify(v))}catch{}}
+};
+const cfg = Object.assign({
+  mode:"auto", kAnt:"", kOai:"", sttModel:"gpt-4o-transcribe", dept:"",
+  fallbackLang:"en", spkPt:true, spkDr:false, rate:0.95, silence:900, ptLang:"auto", face:false
+}, store.get("cfg",{}));
+let curPt = cfg.ptLang==="auto" ? null : cfg.ptLang; // detected/selected patient language
+const turns = []; // in-memory only
+let client = null;
+
+const saveCfg = () => store.set("cfg",cfg);
+const toast = (m,ms=2600) => {const t=$("toast");t.textContent=m;t.classList.add("show");clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove("show"),ms)};
+const live = m => $("live").textContent = m;
+const ptTarget = () => curPt || cfg.fallbackLang;
+const esc = s => String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function makeClient(){
+  client = cfg.kAnt ? new Anthropic({apiKey:cfg.kAnt, dangerouslyAllowBrowser:true}) : null;
+}
+
+// ---------- UI rendering ----------
+function renderHeader(){
+  const code = curPt || cfg.ptLang;
+  $("langChipTxt").textContent = "患者: " + (code==="auto" ? "自動" : L[code]?.j || code) + (cfg.ptLang==="auto" && curPt ? "（判別）" : "");
+  $("ptLangName").textContent = curPt ? L[curPt]?.n || curPt : "";
+  document.body.classList.toggle("face", !!cfg.face);
+  const std = cfg.mode==="std";
+  $("ptMic").hidden = !std;
+  $("mainTxt").textContent = std ? (recOn==="dr" ? "聞き取り中…（タップで終了）" : "医師が話す（日本語）") : (running ? "通訳中（タップで停止）" : "通訳を開始");
+  $("ptMicTxt").textContent = recOn==="pt" ? "Listening… tap to finish" : "Tap to speak" + (curPt && curPt!=="en" ? " · " + L[curPt].n : "");
+  $("ptMic").classList.toggle("on", recOn==="pt");
+  $("main").classList.toggle("on", running || recOn==="dr");
+}
+function renderLangs(){
+  const sel = cfg.ptLang;
+  $("langGrid").innerHTML = LANGS.filter(l=>l[0]!=="ja").map(([c,n,j])=>`<button type="button" data-l="${c}" aria-pressed="${c===sel}"><b>${esc(n)}</b><small>${esc(j)}</small></button>`).join("");
+  $("fallbackLang").innerHTML = LANGS.filter(l=>l[0]!=="auto"&&l[0]!=="ja").map(([c,n,j])=>`<option value="${c}">${esc(j)} (${esc(n)})</option>`).join("");
+}
+function renderLog(){
+  $("log").innerHTML = turns.length ? turns.map(t=>`<div class="turn ${t.fromDoctor?"dr":"pt"}">
+    <div class="meta">${t.time} ・ ${t.fromDoctor?"医師":"患者"} (${esc(L[t.src]?.j||t.src)} → ${esc(L[t.dst]?.j||t.dst)})</div>
+    <div class="o">${esc(t.orig)}</div><div class="t">${esc(t.trans)}</div>
+    ${t.note?`<div class="note">${esc(t.note)}</div>`:""}</div>`).join("") : `<div class="empty-log">まだ会話はありません</div>`;
+}
+
+// ---------- translation (Claude) ----------
+function systemPrompt(){
+  return `You are a professional medical interpreter working in a Japanese outpatient clinic${cfg.dept?` (${cfg.dept})`:""}. A Japanese-speaking doctor is talking with a patient (or family member).
+
+For each utterance you receive:
+1. Identify its language.
+2. If it is Japanese (spoken by the doctor), translate it into ${L[ptTarget()].n} (ISO ${ptTarget()}). Otherwise (spoken by the patient), translate it into natural, polite Japanese for the doctor.
+
+Rules:
+- Translate faithfully and completely. Do not add advice, diagnoses, explanations, or answers of your own. Do not omit hedges, negations, or uncertainty.
+- Preserve every number, dose, unit, frequency, duration, body side (left/right), and medication name exactly.
+- For the patient, use plain, everyday words a layperson understands; keep the doctor's tone warm and respectful.
+- For the doctor, render symptoms precisely (onset, character, severity, location) using standard Japanese clinical wording where it fits, but do not over-interpret.
+- The text came from speech recognition and may contain recognition errors; choose the most plausible meaning in a medical context.
+- Earlier turns are given only as context for pronouns and terminology; translate only the new utterance.
+
+Output format (plain text, nothing else):
+Line 1: LANG=<ISO 639-1 code of the utterance's language>
+Then: the translation only.
+Optionally, only if something is clinically important and ambiguous (unclear drug name, possible mis-recognition of a number, an expression with several meanings), add a final line starting with NOTE= followed by a short note in Japanese for the doctor.`;
+}
+
+function contextBlock(){
+  const recent = turns.slice(-6);
+  if(!recent.length) return "";
+  return "Recent conversation (context only):\n" + recent.map(t=>`${t.fromDoctor?"Doctor":"Patient"}: ${t.orig}`).join("\n") + "\n\n";
+}
+
+let jobChain = Promise.resolve();
+function enqueue(text, hintDoctor){
+  jobChain = jobChain.then(()=>translate(text, hintDoctor)).catch(e=>console.error(e));
+  return jobChain;
+}
+
+async function translate(text, hintDoctor){
+  text = text.trim();
+  if(!text) return;
+  if(!client){ openSettings(); toast("Anthropic APIキーを設定してください"); return; }
+  const target = ptTarget();
+  const content = `${contextBlock()}New utterance${hintDoctor===true?" (from the doctor)":hintDoctor===false?" (from the patient)":""}:\n<<<${text}>>>`;
+
+  let raw = "", lang = null, shown = false;
+  const paint = (final) => {
+    const nl = raw.indexOf("\n");
+    if(!lang && nl>=0){ const m = raw.slice(0,nl).match(/LANG\s*=\s*([a-zA-Z-]+)/); lang = (m?m[1]:"").toLowerCase().split("-")[0] || null; }
+    if(!lang && !final) return;
+    let body = nl>=0 ? raw.slice(nl+1) : (final ? raw.replace(/^LANG\s*=.*$/m,"") : "");
+    let note = "";
+    const ni = body.search(/\n?NOTE\s*=/);
+    if(ni>=0){ note = body.slice(ni).replace(/\n?NOTE\s*=\s*/,"").trim(); body = body.slice(0,ni); }
+    body = body.trim();
+    const fromDoctor = lang ? lang===DOCTOR : !!hintDoctor;
+    if(!shown){ shown = true; }
+    show(fromDoctor, text, body, lang, note, !final);
+    return {fromDoctor, body, note};
+  };
+
+  live("翻訳中…");
+  try{
+    const stream = client.beta.messages.stream({
+      model: "claude-opus-5-5",
+      max_tokens: 4000,
+      output_config: { effort: "low" },
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      system: systemPrompt(),
+      messages: [{ role: "user", content }],
+    });
+    for await (const ev of stream){
+      if(ev.type==="content_block_delta" && ev.delta.type==="text_delta"){ raw += ev.delta.text; paint(false); }
+    }
+    const msg = await stream.finalMessage();
+    if(msg.stop_reason==="refusal"){ live("この発言は翻訳できませんでした"); return; }
+    const r = paint(true);
+    if(!r || !r.body) { live("翻訳結果が空でした"); return; }
+    // update patient language
+    if(!r.fromDoctor && lang && L[lang] && lang!==DOCTOR && lang!==curPt){
+      curPt = lang; renderHeader(); toast("患者言語: " + L[lang].j);
+    }
+    const dst = r.fromDoctor ? target : DOCTOR;
+    turns.push({time:new Date().toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"}), fromDoctor:r.fromDoctor, src:lang||"?", dst, orig:text, trans:r.body, note:r.note});
+    live("準備できました");
+    if(r.fromDoctor ? cfg.spkPt : cfg.spkDr) await speak(r.body, dst);
+  }catch(e){
+    console.error(e);
+    const s = e?.status;
+    live(s===401?"Anthropic APIキーが無効です":s===429?"混雑中です。少し待って再試行してください":s===529?"サービスが混雑しています":"翻訳エラー: " + (e?.message||e).toString().slice(0,80));
+  }
+}
+
+function show(fromDoctor, orig, trans, lang, note, streaming){
+  if(fromDoctor){
+    $("ptWho").textContent = "Doctor";
+    $("ptBig").textContent = trans || "…"; $("ptBig").classList.remove("empty");
+    $("ptSmall").textContent = "";
+    $("drWho").textContent = "医師の発言（患者側に表示中）";
+    $("drLang").textContent = "→ " + (L[ptTarget()]?.j||"");
+    $("drBig").textContent = orig; $("drBig").classList.remove("empty");
+    $("drSmall").textContent = trans;
+    $("drNote").textContent = note ? "⚠ " + note : "";
+  }else{
+    $("drWho").textContent = "患者さんの発言";
+    $("drLang").textContent = lang && L[lang] ? L[lang].j + " → 日本語" : "";
+    $("drBig").textContent = trans || "…"; $("drBig").classList.remove("empty");
+    $("drSmall").textContent = orig;
+    $("drNote").textContent = note ? "⚠ " + note : "";
+    $("ptWho").textContent = lang && L[lang] ? "You said · " + L[lang].n : "You said";
+    $("ptBig").textContent = orig; $("ptBig").classList.remove("empty");
+    $("ptSmall").textContent = streaming ? "" : "✓ Translated for the doctor";
+  }
+}
+
+// ---------- speech synthesis ----------
+let speaking = false;
+function pickVoice(loc){
+  const vs = speechSynthesis.getVoices();
+  const p = loc.split("-")[0];
+  return vs.find(v=>v.lang.replace("_","-")===loc) || vs.find(v=>v.lang.toLowerCase().startsWith(p));
+}
+function speak(text, code){
+  return new Promise(res=>{
+    if(!("speechSynthesis" in window) || !text){ res(); return; }
+    const loc = L[code]?.loc || code;
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = loc; u.rate = cfg.rate;
+    const v = pickVoice(loc); if(v) u.voice = v;
+    speaking = true;
+    const done = ()=>{ setTimeout(()=>{speaking=false; res();}, 350); };
+    u.onend = done; u.onerror = done;
+    speechSynthesis.cancel(); speechSynthesis.speak(u);
+  });
+}
+function unlockAudio(){
+  try{ const u = new SpeechSynthesisUtterance(" "); u.volume = 0; speechSynthesis.speak(u); }catch{}
+}
+
+// ---------- AUTO mode: VAD + OpenAI transcription ----------
+let running = false, media = null, actx = null, analyser = null, rec = null, chunks = [], timer = null;
+let segStart = 0, voiced = 0, lastVoice = 0, hadSpeech = false, floor = 0.01;
+
+function mimeType(){
+  for(const t of ["audio/mp4","audio/webm;codecs=opus","audio/webm","audio/ogg"]) if(window.MediaRecorder && MediaRecorder.isTypeSupported(t)) return t;
+  return "";
+}
+function newRecorder(){
+  const mt = mimeType();
+  rec = new MediaRecorder(media, mt?{mimeType:mt}:undefined);
+  const mine = chunks = [];
+  rec.ondataavailable = e => { if(e.data && e.data.size) mine.push(e.data); };
+  rec.start();
+  segStart = performance.now(); voiced = 0; hadSpeech = false;
+}
+function cut(send){
+  const r = rec, myChunks = chunks;
+  if(!r) return;
+  r.onstop = () => {
+    if(send && myChunks.length){
+      const blob = new Blob(myChunks, {type: r.mimeType || "audio/mp4"});
+      transcribeAndTranslate(blob);
+    }
+  };
+  try{ r.stop(); }catch{}
+  if(running) newRecorder();
+}
+async function startAuto(){
+  if(!cfg.kOai){ openSettings(); toast("自動モードには OpenAI APIキーが必要です（または標準モードへ）",4000); return; }
+  if(!client){ openSettings(); toast("Anthropic APIキーを設定してください"); return; }
+  try{
+    media = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  }catch(e){ toast("マイクを使用できません。Safariの設定でマイクを許可してください",4000); return; }
+  actx = new (window.AudioContext||window.webkitAudioContext)();
+  const src = actx.createMediaStreamSource(media);
+  analyser = actx.createAnalyser(); analyser.fftSize = 1024;
+  src.connect(analyser);
+  running = true; renderHeader(); live("聞き取り中… 医師・患者どちらが話しても大丈夫です");
+  newRecorder();
+  const buf = new Float32Array(analyser.fftSize);
+  timer = setInterval(()=>{
+    analyser.getFloatTimeDomainData(buf);
+    let s=0; for(const x of buf) s+=x*x;
+    const rms = Math.sqrt(s/buf.length), now = performance.now();
+    if(speaking || speechSynthesis.speaking){ if(hadSpeech||now-segStart>500) cut(false); return; }
+    const isVoice = rms > Math.max(0.012, floor*3);
+    if(!isVoice) floor = floor*0.97 + rms*0.03;
+    $("main").classList.toggle("voice", isVoice);
+    if(isVoice){ voiced++; lastVoice = now; if(voiced>=5) hadSpeech = true; }
+    const silence = now - lastVoice;
+    if(hadSpeech && silence > cfg.silence) cut(true);
+    else if(hadSpeech && now - segStart > 25000) cut(true);
+    else if(!hadSpeech && now - segStart > 8000) cut(false);
+  }, 50);
+}
+function stopAuto(){
+  running = false;
+  clearInterval(timer); timer = null;
+  if(rec && hadSpeech) cut(true); else if(rec) cut(false);
+  rec = null;
+  media?.getTracks().forEach(t=>t.stop()); media = null;
+  actx?.close().catch(()=>{}); actx = null;
+  $("main").classList.remove("voice");
+  renderHeader(); live("停止しました");
+}
+
+let sttChain = Promise.resolve();
+function transcribeAndTranslate(blob){
+  // transcribe in parallel but keep output order
+  const p = transcribe(blob);
+  sttChain = sttChain.then(async ()=>{
+    const text = await p.catch(e=>{ live("音声認識エラー: " + e.message); return ""; });
+    if(text && !HALLU.test(text.trim())) { live("認識: " + text); await enqueue(text); }
+  });
+}
+async function transcribe(blob){
+  live("音声認識中…");
+  const ext = (blob.type.includes("webm")?"webm":blob.type.includes("ogg")?"ogg":"mp4");
+  const fd = new FormData();
+  fd.append("file", blob, "segment." + ext);
+  fd.append("model", cfg.sttModel);
+  fd.append("prompt", "外来診察での医師と患者の会話。Medical consultation between a doctor and a patient." + (cfg.dept?` ${cfg.dept}`:""));
+  const r = await fetch("https://api.openai.com/v1/audio/transcriptions", {method:"POST", headers:{Authorization:"Bearer "+cfg.kOai}, body:fd});
+  if(!r.ok){ throw new Error(r.status===401?"OpenAI APIキーが無効です":`HTTP ${r.status}`); }
+  const j = await r.json();
+  return (j.text||"").trim();
+}
+
+// ---------- STANDARD mode: Web Speech API ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recOn = null, sr = null, srFinal = "", srInterim = "";
+function startStd(who){
+  if(!SR){ toast("この端末では内蔵音声認識が使えません。自動モードか文字入力をご利用ください",4000); return; }
+  if(!client){ openSettings(); toast("Anthropic APIキーを設定してください"); return; }
+  if(recOn){ const same = recOn===who; sr?.stop(); if(same) return; }
+  speechSynthesis.cancel();
+  sr = new SR();
+  const code = who==="dr" ? DOCTOR : ptTarget();
+  sr.lang = L[code].loc; sr.interimResults = true; sr.continuous = true;
+  srFinal = ""; srInterim = ""; recOn = who; renderHeader();
+  live(who==="dr" ? "聞き取り中（日本語）…" : `Listening (${L[code].n})…`);
+  sr.onresult = e => {
+    srInterim = "";
+    for(let i=e.resultIndex;i<e.results.length;i++){
+      const r = e.results[i];
+      if(r.isFinal) srFinal += r[0].transcript + " "; else srInterim += r[0].transcript;
+    }
+    live((srFinal + srInterim).trim() || "…");
+  };
+  sr.onerror = e => { if(e.error!=="no-speech" && e.error!=="aborted") toast("音声認識エラー: " + e.error); };
+  sr.onend = () => {
+    const text = (srFinal + srInterim).trim();
+    const wasDr = recOn==="dr";
+    recOn = null; sr = null; renderHeader();
+    if(text) enqueue(text, wasDr); else live("音声が聞き取れませんでした");
+  };
+  try{ sr.start(); }catch(e){ recOn=null; renderHeader(); }
+}
+
+// ---------- settings ----------
+function openSettings(){
+  $("kAnt").value = cfg.kAnt; $("kOai").value = cfg.kOai;
+  $("sttModel").value = cfg.sttModel; $("dept").value = cfg.dept;
+  $("fallbackLang").value = cfg.fallbackLang;
+  $("spkPt").checked = cfg.spkPt; $("spkDr").checked = cfg.spkDr;
+  $("rate").value = cfg.rate; $("silence").value = String(cfg.silence);
+  setModeSeg(cfg.mode);
+  if(!$("setDlg").open) $("setDlg").showModal();
+}
+let pendingMode = cfg.mode;
+function setModeSeg(m){ pendingMode = m; for(const b of $("modeSeg").querySelectorAll("button")) b.setAttribute("aria-pressed", b.dataset.mode===m); }
+
+// ---------- events ----------
+$("modeSeg").addEventListener("click", e=>{ const b=e.target.closest("button"); if(b) setModeSeg(b.dataset.mode); });
+$("setDlg").addEventListener("close", ()=>{
+  if($("setDlg").returnValue!=="save") return;
+  Object.assign(cfg, {
+    kAnt:$("kAnt").value.trim(), kOai:$("kOai").value.trim(), sttModel:$("sttModel").value,
+    dept:$("dept").value.trim(), fallbackLang:$("fallbackLang").value,
+    spkPt:$("spkPt").checked, spkDr:$("spkDr").checked, rate:+$("rate").value, silence:+$("silence").value
+  });
+  if(pendingMode!==cfg.mode){ if(running) stopAuto(); if(recOn) sr?.stop(); cfg.mode = pendingMode; }
+  saveCfg(); makeClient(); renderHeader(); toast("保存しました");
+});
+$("setBtn").onclick = openSettings;
+$("faceBtn").onclick = ()=>{ cfg.face = !cfg.face; saveCfg(); renderHeader(); };
+$("langChip").onclick = ()=>{ renderLangs(); $("langDlg").showModal(); };
+$("langGrid").addEventListener("click", e=>{
+  const b = e.target.closest("button"); if(!b) return;
+  cfg.ptLang = b.dataset.l; curPt = cfg.ptLang==="auto" ? null : cfg.ptLang;
+  saveCfg(); renderHeader(); $("langDlg").close();
+  if(curPt){ $("ptBig").textContent = ""; $("ptBig").classList.add("empty"); }
+});
+$("main").onclick = ()=>{
+  unlockAudio();
+  if(cfg.mode==="std") return startStd("dr");
+  running ? stopAuto() : startAuto();
+};
+$("ptMic").onclick = ()=>{ unlockAudio(); startStd("pt"); };
+$("kbBtn").onclick = ()=>{ $("typeRow").classList.toggle("show"); if($("typeRow").classList.contains("show")) $("typeIn").focus(); };
+$("typeRow").addEventListener("submit", e=>{ e.preventDefault(); unlockAudio(); const v=$("typeIn").value; $("typeIn").value=""; enqueue(v); });
+$("phrBtn").onclick = ()=>{ $("phrList").innerHTML = PHRASES.map((p,i)=>`<button type="button" data-i="${i}">${esc(p)}</button>`).join(""); $("phrDlg").showModal(); };
+$("phrList").addEventListener("click", e=>{ const b=e.target.closest("button"); if(!b) return; unlockAudio(); $("phrDlg").close(); enqueue(PHRASES[+b.dataset.i], true); });
+$("logBtn").onclick = ()=>{ renderLog(); $("logDlg").showModal(); };
+$("clearLog").onclick = ()=>{ turns.length = 0; renderLog(); toast("履歴を消去しました"); };
+$("copyLog").onclick = async ()=>{
+  const txt = turns.map(t=>`[${t.time}] ${t.fromDoctor?"医師":"患者"}（${L[t.src]?.j||t.src}）: ${t.orig}\n　→ ${t.trans}${t.note?`\n　※${t.note}`:""}`).join("\n");
+  try{ await navigator.clipboard.writeText(txt || ""); toast("コピーしました"); }catch{ toast("コピーできませんでした"); }
+};
+document.addEventListener("visibilitychange", ()=>{ if(document.hidden && running) stopAuto(); });
+if("speechSynthesis" in window) speechSynthesis.onvoiceschanged = ()=>{};
+
+// ---------- boot ----------
+renderLangs(); makeClient(); renderHeader();
+if(cfg.mode==="std"){ $("drBig").textContent = "「医師が話す」または患者側の「Tap to speak」を押して話してください。"; }
+if(!cfg.kAnt) setTimeout(openSettings, 300);
+if("serviceWorker" in navigator && location.protocol==="https:") navigator.serviceWorker.register("sw.js").catch(()=>{});
+}
+</script>
+</body>
+</html>
