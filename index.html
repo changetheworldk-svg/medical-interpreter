@@ -314,7 +314,7 @@ const LANGS = [
 ];
 const L = Object.fromEntries(LANGS.map(([c,n,j,loc])=>[c,{n,j,loc}]));
 const DOCTOR = "ja";
-const APP_VER = "v8（12/18）";
+const APP_VER = "v9（12/18）";
 const PHRASES = [
   "こんにちは。担当医です。今日はどうされましたか？",
   "その症状はいつからありますか？",
@@ -370,6 +370,7 @@ function keyHint(k, kind){
     if(!k.startsWith("sk-ant-api")) return "形式が違うようです。Anthropic の API キーは「sk-ant-api」で始まります。";
     if(k.length < 90) return `キーが短すぎます（${k.length}文字）。コピーが途中で切れている可能性があります。`;
   }else{
+    if(k.startsWith("sk-ant")) return "これは Anthropic のキーです。OpenAI 欄には platform.openai.com で発行したキー（sk-proj-… など）を入れてください。";
     if(!k.startsWith("sk-")) return "形式が違うようです。OpenAI の API キーは「sk-」で始まります。";
   }
   return "";
@@ -827,7 +828,10 @@ $("setDlg").addEventListener("close", ()=>{
     listen:$("listen").value, sens:$("sens").value
   });
   if(pendingMode!==cfg.mode){ if(running) stopAuto(); if(recOn) sr?.stop(); cfg.mode = pendingMode; }
-  saveCfg(); makeClient(); renderHeader(); toast("保存しました");
+  saveCfg(); makeClient(); renderHeader();
+  if(cfg.kOai.startsWith("sk-ant")) toast("⚠ OpenAI欄にAnthropicのキーが入っています。OpenAIのキーを入れてください", 8000);
+  else if(cfg.kAnt && !cfg.kAnt.startsWith("sk-ant")) toast("⚠ Anthropic欄のキーの形式が違います（sk-ant-… で始まるはずです）", 8000);
+  else toast("保存しました");
 });
 $("setBtn").onclick = openSettings;
 const testOut = (m)=>{ const o=$("testOut"); o.hidden=false; o.textContent=m; };
