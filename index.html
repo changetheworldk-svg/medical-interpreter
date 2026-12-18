@@ -61,6 +61,9 @@ body.face #patient{transform:rotate(180deg)}
 
 /* control bar */
 #bar{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-block:1px solid var(--line);background:var(--bg)}
+#meter{height:6px;border-radius:3px;background:var(--chip);overflow:hidden;max-width:360px;width:100%;margin:0 auto}
+#meter i{display:block;height:100%;width:0;background:var(--acc);transition:width .05s}
+#meter[hidden]{display:none}
 #live{font-size:14px;color:var(--mute);min-height:1.5em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
 .row{display:flex;gap:8px;align-items:center;justify-content:center}
 #main{flex:1;max-width:360px;min-height:56px;border-radius:16px;background:var(--ink);color:var(--bg);font-weight:700;font-size:17px;display:flex;align-items:center;justify-content:center;gap:10px}
@@ -156,6 +159,7 @@ label.c input{width:22px;height:22px}
 
   <section id="bar" aria-label="操作">
     <div id="live">準備できました</div>
+    <div id="meter" hidden title="マイク入力レベル"><i></i></div>
     <div class="row">
       <button class="tool" id="phrBtn" aria-label="定型文"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>定型文</button>
       <button id="main"><span class="dot"></span><span id="mainTxt">通訳を開始</span></button>
@@ -568,6 +572,15 @@ function replay(who){
 }
 
 // ---------- AUTO mode: VAD + OpenAI transcription ----------
+let srcNode = null, peak = 0, openedAt = 0, warnedSilent = false;
+// iPhone only lets an AudioContext run if it is created/resumed inside a tap. Do that synchronously in the
+// tap handler and keep the same context for the whole session (also across the mic pauses for reading aloud).
+function ensureCtx(){
+  try{
+    if(!actx || actx.state==="closed") actx = new (window.AudioContext||window.webkitAudioContext)();
+    if(actx.state!=="running") actx.resume().catch(()=>{});
+  }catch{}
+}
 let running = false, media = null, actx = null, analyser = null, rec = null, chunks = [], timer = null;
 let segStart = 0, voiced = 0, lastVoice = 0, hadSpeech = false, floor = 0.01;
 
@@ -599,10 +612,13 @@ function cut(send){
 async function openMic(){
   media = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
   setSession("play-and-record");
-  actx = new (window.AudioContext||window.webkitAudioContext)();
-  const src = actx.createMediaStreamSource(media);
+  ensureCtx();
+  srcNode = actx.createMediaStreamSource(media);
   analyser = actx.createAnalyser(); analyser.fftSize = 1024;
-  src.connect(analyser);
+  srcNode.connect(analyser);
+  try{ await actx.resume(); }catch{}
+  peak = 0; openedAt = performance.now(); floor = 0.005;
+  $("meter").hidden = false;
   newRecorder();
   const buf = new Float32Array(analyser.fftSize);
   clearInterval(timer);
@@ -611,8 +627,15 @@ async function openMic(){
     analyser.getFloatTimeDomainData(buf);
     let s=0; for(const x of buf) s+=x*x;
     const rms = Math.sqrt(s/buf.length), now = performance.now();
+    $("meter").firstElementChild.style.width = Math.min(100, rms/0.06*100) + "%";
+    peak = Math.max(peak, rms);
+    if(actx && actx.state!=="running" && now - openedAt > 1000){ actx.resume().catch(()=>{}); }
+    if(!warnedSilent && now - openedAt > 4000 && peak < 0.0005){
+      warnedSilent = true;
+      live("⚠ マイクの音が届いていません。画面をタップするか、一度停止して再開してください");
+    }
     if(speaking || speechSynthesis.speaking){ if(hadSpeech||now-segStart>500) cut(false); return; }
-    const isVoice = rms > Math.max(0.012, floor*3);
+    const isVoice = rms > Math.max(0.006, floor*2.5);
     if(!isVoice) floor = floor*0.97 + rms*0.03;
     $("main").classList.toggle("voice", isVoice);
     if(isVoice){ voiced++; lastVoice = now; if(voiced>=5) hadSpeech = true; }
@@ -627,13 +650,15 @@ function closeMic(send){
   const m = media; media = null;          // so cut() does not start a new recorder
   if(rec) cut(!!send && hadSpeech);
   m?.getTracks().forEach(t=>t.stop());
-  actx?.close().catch(()=>{}); actx = null; analyser = null;
+  try{ srcNode?.disconnect(); }catch{}
+  srcNode = null; analyser = null;
+  $("meter").hidden = true;
   $("main").classList.remove("voice");
 }
 async function startAuto(){
   if(!cfg.kOai){ openSettings(); toast("自動モードには OpenAI APIキーが必要です（または標準モードへ）",4000); return; }
   if(!client){ openSettings(); toast("Anthropic APIキーを設定してください"); return; }
-  running = true; micPaused = false; renderHeader();
+  running = true; micPaused = false; warnedSilent = false; renderHeader();
   try{ await openMic(); }
   catch(e){ running = false; renderHeader(); toast("マイクを使用できません。Safariの設定でマイクを許可してください",4000); return; }
   live("聞き取り中… 医師・患者どちらが話しても大丈夫です");
@@ -759,6 +784,7 @@ $("langGrid").addEventListener("click", e=>{
 });
 $("main").onclick = ()=>{
   unlockAudio();
+  if(cfg.mode!=="std" && !running) ensureCtx();
   if(cfg.mode==="std") return startStd("dr");
   running ? stopAuto() : startAuto();
 };
@@ -773,6 +799,7 @@ $("copyLog").onclick = async ()=>{
   const txt = turns.map(t=>`[${t.time}] ${t.fromDoctor?"医師":"患者"}（${L[t.src]?.j||t.src}）: ${t.orig}\n　→ ${t.trans}${t.note?`\n　※${t.note}`:""}`).join("\n");
   try{ await navigator.clipboard.writeText(txt || ""); toast("コピーしました"); }catch{ toast("コピーできませんでした"); }
 };
+document.addEventListener("pointerdown", ()=>{ if(running && actx && actx.state!=="running") actx.resume().catch(()=>{}); }, true);
 document.addEventListener("visibilitychange", ()=>{ if(document.hidden && running) stopAuto(); });
 if("speechSynthesis" in window){ speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = ()=>speechSynthesis.getVoices(); }
 
