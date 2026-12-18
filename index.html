@@ -91,7 +91,7 @@ label.c{display:flex;gap:10px;align-items:center;font-size:15px;min-height:44px}
 label.c input{width:22px;height:22px}
 .btn{min-height:44px;padding:0 18px;border-radius:12px;background:var(--chip);font-weight:600}
 .btn.pri{background:var(--ink);color:var(--bg)}
-.warn{font-size:13px;color:var(--mute);background:var(--chip);border-radius:12px;padding:10px 12px}
+.warn{white-space:pre-wrap;font-size:13px;color:var(--mute);background:var(--chip);border-radius:12px;padding:10px 12px}
 .seg{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .seg button{min-height:48px;border-radius:12px;background:var(--chip);font-weight:600;font-size:14px;padding:6px}
 .seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
@@ -176,6 +176,11 @@ label.c input{width:22px;height:22px}
         <input id="kAnt" type="password" autocomplete="off" placeholder="sk-ant-...">
         <span>console.anthropic.com で発行。この端末内にのみ保存されます。</span>
       </label>
+      <div class="row" style="justify-content:flex-start;flex-wrap:wrap">
+        <button type="button" class="btn" id="testAnt">Anthropic 接続テスト</button>
+        <button type="button" class="btn" id="testOai">OpenAI 接続テスト</button>
+      </div>
+      <div class="warn" id="testOut" hidden></div>
       <label class="f">OpenAI APIキー（自動モードの音声認識・言語判別）
         <input id="kOai" type="password" autocomplete="off" placeholder="sk-...">
         <span>platform.openai.com で発行。標準モードのみなら不要。</span>
@@ -306,6 +311,7 @@ const cfg = Object.assign({
   mode:"auto", kAnt:"", kOai:"", sttModel:"gpt-4o-transcribe", dept:"",
   fallbackLang:"en", spkPt:true, spkDr:false, rate:0.95, silence:900, ptLang:"auto", face:false
 }, store.get("cfg",{}));
+cfg.kAnt = cleanKey(cfg.kAnt); cfg.kOai = cleanKey(cfg.kOai);
 let curPt = cfg.ptLang==="auto" ? null : cfg.ptLang; // detected/selected patient language
 const turns = []; // in-memory only
 let client = null;
@@ -316,6 +322,30 @@ const live = m => $("live").textContent = m;
 const ptTarget = () => curPt || cfg.fallbackLang;
 const esc = s => String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
+// Remove spaces, line breaks, invisible chars, quotes and full-width characters that sneak in when pasting on iPhone
+function cleanKey(v){ return String(v||"").normalize("NFKC").replace(/[\s\u200B-\u200D\u2060\uFEFF"'`「」『』]/g,""); }
+function keyHint(k, kind){
+  if(!k) return "キーが入力されていません。";
+  if(kind==="ant"){
+    if(k.startsWith("sk-ant-admin")) return "これは管理用キー（Admin key）です。通常の API キー（sk-ant-api…）を発行して入力してください。";
+    if(k.startsWith("sk-ant-oat")) return "これは Claude.ai / Claude Code のログイン用トークンで、API キーではありません。console.anthropic.com の「API Keys」で発行したキー（sk-ant-api…）を入力してください。";
+    if(!k.startsWith("sk-ant-api")) return "形式が違うようです。Anthropic の API キーは「sk-ant-api」で始まります。";
+    if(k.length < 90) return `キーが短すぎます（${k.length}文字）。コピーが途中で切れている可能性があります。`;
+  }else{
+    if(!k.startsWith("sk-")) return "形式が違うようです。OpenAI の API キーは「sk-」で始まります。";
+  }
+  return "";
+}
+function apiErrText(e){
+  const s = e?.status, m = e?.error?.error?.message || e?.message || String(e);
+  const ja = s===401 ? "キーが認識されません（無効・削除済み・入力ミス）"
+    : s===400 && /credit|balance|billing/i.test(m) ? "クレジット残高が不足しています（Console の Billing で購入が必要）"
+    : s===403 ? "このキーには権限がありません"
+    : s===404 ? "モデルが見つかりません"
+    : s===429 ? "利用上限または混雑"
+    : s===529 ? "サービス混雑中" : "";
+  return `${ja?ja+"／":""}HTTP ${s??"-"}: ${m}`.slice(0,300);
+}
 function makeClient(){
   client = cfg.kAnt ? new Anthropic({apiKey:cfg.kAnt, dangerouslyAllowBrowser:true}) : null;
 }
@@ -431,7 +461,8 @@ async function translate(text, hintDoctor){
   }catch(e){
     console.error(e);
     const s = e?.status;
-    live(s===401?"Anthropic APIキーが無効です":s===429?"混雑中です。少し待って再試行してください":s===529?"サービスが混雑しています":"翻訳エラー: " + (e?.message||e).toString().slice(0,80));
+    live("Anthropic: " + apiErrText(e));
+    if(s===401 || s===400 || s===403) toast("翻訳できません: " + apiErrText(e), 7000);
   }
 }
 
@@ -619,7 +650,7 @@ $("modeSeg").addEventListener("click", e=>{ const b=e.target.closest("button"); 
 $("setDlg").addEventListener("close", ()=>{
   if($("setDlg").returnValue!=="save") return;
   Object.assign(cfg, {
-    kAnt:$("kAnt").value.trim(), kOai:$("kOai").value.trim(), sttModel:$("sttModel").value,
+    kAnt:cleanKey($("kAnt").value), kOai:cleanKey($("kOai").value), sttModel:$("sttModel").value,
     dept:$("dept").value.trim(), fallbackLang:$("fallbackLang").value,
     spkPt:$("spkPt").checked, spkDr:$("spkDr").checked, rate:+$("rate").value, silence:+$("silence").value
   });
@@ -627,6 +658,27 @@ $("setDlg").addEventListener("close", ()=>{
   saveCfg(); makeClient(); renderHeader(); toast("保存しました");
 });
 $("setBtn").onclick = openSettings;
+const testOut = (m)=>{ const o=$("testOut"); o.hidden=false; o.textContent=m; };
+$("testAnt").onclick = async ()=>{
+  const k = cleanKey($("kAnt").value); $("kAnt").value = k;
+  const hint = keyHint(k,"ant");
+  testOut("テスト中…" + (hint?"\n⚠ "+hint:""));
+  try{
+    const c = new Anthropic({apiKey:k, dangerouslyAllowBrowser:true, maxRetries:0});
+    const r = await c.messages.create({model:"claude-opus-5-5", max_tokens:200, output_config:{effort:"low"}, messages:[{role:"user",content:"Reply with: OK"}]});
+    testOut(`✅ 接続成功（${k.length}文字, ${k.slice(0,10)}…${k.slice(-4)}）。「保存」を押してください。`);
+  }catch(e){ testOut(`❌ 接続失敗（${k.length}文字, ${k.slice(0,10)}…${k.slice(-4)}）\n${apiErrText(e)}${hint?"\n⚠ "+hint:""}`); }
+};
+$("testOai").onclick = async ()=>{
+  const k = cleanKey($("kOai").value); $("kOai").value = k;
+  const hint = keyHint(k,"oai");
+  testOut("テスト中…");
+  try{
+    const r = await fetch("https://api.openai.com/v1/models", {headers:{Authorization:"Bearer "+k}});
+    if(r.ok) testOut(`✅ OpenAI 接続成功（${k.length}文字）。「保存」を押してください。`);
+    else { const j = await r.json().catch(()=>({})); testOut(`❌ OpenAI 接続失敗 HTTP ${r.status}: ${j?.error?.message||""}${hint?"\n⚠ "+hint:""}`); }
+  }catch(e){ testOut("❌ OpenAI に接続できません: " + e.message); }
+};
 $("faceBtn").onclick = ()=>{ cfg.face = !cfg.face; saveCfg(); renderHeader(); };
 $("langChip").onclick = ()=>{ renderLangs(); $("langDlg").showModal(); };
 $("langGrid").addEventListener("click", e=>{
