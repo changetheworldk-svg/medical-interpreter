@@ -165,7 +165,7 @@ label.c input{width:22px;height:22px}
       <button id="main"><span class="dot"></span><span id="mainTxt">通訳を開始</span></button>
       <button class="tool" id="kbBtn" aria-label="文字入力"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>入力</button>
       <button class="tool" id="cutBtn" hidden aria-label="ここで区切って翻訳"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>区切る</button>
-      <button class="tool" id="logBtn" aria-label="会話履歴"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 8v4l3 2"/><circle cx="12" cy="12" r="9"/></svg>履歴</button>
+      <button class="tool" id="wipeBtn" aria-label="会話を消去して次の患者へ"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>消去</button>
     </div>
     <form class="row" id="typeRow">
       <input id="typeIn" placeholder="入力して翻訳（どの言語でも可）" autocomplete="off" enterkeyhint="send">
@@ -236,6 +236,14 @@ label.c input{width:22px;height:22px}
           <option value="high">高（声が小さい人・静かな部屋）</option>
         </select>
       </label>
+      <label class="f">会話の自動消去（最後の発言から）
+        <select id="wipeMin">
+          <option value="1">1分後</option>
+          <option value="2">2分後</option>
+          <option value="5">5分後</option>
+        </select>
+        <span>画面の表示・翻訳用の文脈をすべて消します。アプリを閉じた・画面を切り替えたときも即時消去します。</span>
+      </label>
       <label class="f">無音で区切るまでの時間（ハンズフリー時）
         <select id="silence">
           <option value="600">0.6秒（速い）</option>
@@ -245,7 +253,7 @@ label.c input{width:22px;height:22px}
       </label>
       <div class="warn">
         ⚠ 機械翻訳は補助ツールです。インフォームド・コンセント、重大な告知、手術説明などは医療通訳者の利用を検討してください。<br>
-        ⚠ 音声・文字は翻訳のため Anthropic / OpenAI のAPIに送信されます。氏名・ID等の個人特定情報は話さないようにし、所属施設の規程を確認してください。会話履歴はこの画面を閉じると消去されます（端末に保存しません）。
+        ⚠ 音声・文字は翻訳のため Anthropic / OpenAI のAPIに送信されます。氏名・ID等の個人特定情報は話さないようにし、所属施設の規程を確認してください。会話の内容は端末に保存せず、履歴機能もありません（自動消去・アプリ切替時に消去）。
       </div>
     </div>
     <div class="foot">
@@ -269,16 +277,6 @@ label.c input{width:22px;height:22px}
   </form>
 </dialog>
 
-<dialog id="logDlg">
-  <form method="dialog" class="dlg">
-    <h2>会話履歴 <button class="icon" value="cancel" aria-label="閉じる">✕</button></h2>
-    <div class="body"><div id="log"></div></div>
-    <div class="foot">
-      <button class="btn" type="button" id="clearLog">消去</button>
-      <button class="btn pri" type="button" id="copyLog">カルテ用にコピー</button>
-    </div>
-  </form>
-</dialog>
 
 <div id="toast" role="status"></div>
 
@@ -314,7 +312,7 @@ const LANGS = [
 ];
 const L = Object.fromEntries(LANGS.map(([c,n,j,loc])=>[c,{n,j,loc}]));
 const DOCTOR = "ja";
-const APP_VER = "v9（12/18）";
+const APP_VER = "v10（12/18）";
 const PHRASES = [
   "こんにちは。担当医です。今日はどうされましたか？",
   "その症状はいつからありますか？",
@@ -345,13 +343,15 @@ const store = {
 };
 const cfg = Object.assign({
   mode:"auto", kAnt:"", kOai:"", sttModel:"gpt-4o-transcribe", dept:"",
-  fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, listen:"ptt", sens:"normal", ptLang:"auto", face:false
+  fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, listen:"ptt", sens:"normal", wipeMin:2, ptLang:"auto", face:false
 }, store.get("cfg",{}));
 if(!(cfg.v>=3)){ cfg.listen = "ptt"; cfg.sens = "normal"; cfg.v = 3; store.set("cfg",cfg); } // v3: tap-to-talk default (noise)
 if(!(cfg.v>=2)){ cfg.spkDr = true; cfg.spkOn = true; cfg.v = 2; store.set("cfg",cfg); } // v2: read-aloud on by default
 cfg.kAnt = cleanKey(cfg.kAnt); cfg.kOai = cleanKey(cfg.kOai);
 let curPt = cfg.ptLang==="auto" ? null : cfg.ptLang; // detected/selected patient language
-const turns = []; // in-memory only
+// Short-lived context for the translator only: the last few utterances, in memory, never saved or shown.
+const ctx = [];
+let epoch = 0, lastActivity = Date.now();
 let client = null;
 
 const saveCfg = () => store.set("cfg",cfg);
@@ -413,13 +413,6 @@ function renderLangs(){
   $("langGrid").innerHTML = LANGS.filter(l=>l[0]!=="ja").map(([c,n,j])=>`<button type="button" data-l="${c}" aria-pressed="${c===sel}"><b>${esc(n)}</b><small>${esc(j)}</small></button>`).join("");
   $("fallbackLang").innerHTML = LANGS.filter(l=>l[0]!=="auto"&&l[0]!=="ja").map(([c,n,j])=>`<option value="${c}">${esc(j)} (${esc(n)})</option>`).join("");
 }
-function renderLog(){
-  $("log").innerHTML = turns.length ? turns.map((t,i)=>`<div class="turn ${t.fromDoctor?"dr":"pt"}">
-    <div class="meta">${t.time} ・ ${t.fromDoctor?"医師":"患者"} (${esc(L[t.src]?.j||t.src)} → ${esc(L[t.dst]?.j||t.dst)})</div>
-    <div class="o">${esc(t.orig)}</div><div class="t">${esc(t.trans)}</div>
-    ${t.note?`<div class="note">${esc(t.note)}</div>`:""}<button type="button" class="rp" data-i="${i}">🔊 読み上げ</button></div>`).join("") : `<div class="empty-log">まだ会話はありません</div>`;
-}
-
 // ---------- translation (Claude) ----------
 function systemPrompt(){
   return `You are a professional medical interpreter working in a Japanese outpatient clinic${cfg.dept?` (${cfg.dept})`:""}. A Japanese-speaking doctor is talking with a patient (or family member).
@@ -443,14 +436,14 @@ Optionally, only if something is clinically important and ambiguous (unclear dru
 }
 
 function contextBlock(){
-  const recent = turns.slice(-6);
-  if(!recent.length) return "";
-  return "Recent conversation (context only):\n" + recent.map(t=>`${t.fromDoctor?"Doctor":"Patient"}: ${t.orig}`).join("\n") + "\n\n";
+  if(!ctx.length) return "";
+  return "Recent conversation (context only):\n" + ctx.map(t=>`${t.fromDoctor?"Doctor":"Patient"}: ${t.orig}`).join("\n") + "\n\n";
 }
 
 let jobChain = Promise.resolve();
 function enqueue(text, hintDoctor){
-  jobChain = jobChain.then(()=>translate(text, hintDoctor)).catch(e=>console.error(e));
+  const my = epoch;
+  jobChain = jobChain.then(()=>{ if(my===epoch) return translate(text, hintDoctor); }).catch(()=>{});
   return jobChain;
 }
 
@@ -462,6 +455,7 @@ async function translate(text, hintDoctor){
   const content = `${contextBlock()}New utterance${hintDoctor===true?" (from the doctor)":hintDoctor===false?" (from the patient)":""}:\n<<<${text}>>>`;
 
   let raw = "", lang = null, shown = false;
+  const myEpoch = epoch;
   const paint = (final) => {
     const nl = raw.indexOf("\n");
     if(!lang && nl>=0){ const m = raw.slice(0,nl).match(/LANG\s*=\s*([a-zA-Z-]+)/); lang = (m?m[1]:"").toLowerCase().split("-")[0] || null; }
@@ -489,6 +483,7 @@ async function translate(text, hintDoctor){
       messages: [{ role: "user", content }],
     });
     for await (const ev of stream){
+      if(myEpoch!==epoch){ stream.abort(); return; }
       if(ev.type==="content_block_delta" && ev.delta.type==="text_delta"){ raw += ev.delta.text; paint(false); }
     }
     const msg = await stream.finalMessage();
@@ -500,13 +495,15 @@ async function translate(text, hintDoctor){
       curPt = lang; renderHeader(); toast("患者言語: " + L[lang].j);
     }
     const dst = r.fromDoctor ? target : DOCTOR;
-    turns.push({time:new Date().toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"}), fromDoctor:r.fromDoctor, src:lang||"?", dst, orig:text, trans:r.body, note:r.note});
+    if(myEpoch!==epoch) return;
+    ctx.push({fromDoctor:r.fromDoctor, orig:text}); if(ctx.length > 4) ctx.shift();
+    lastActivity = Date.now();
     live("準備できました");
     if(r.fromDoctor) lastPt = {text:r.body, lang:dst}; else lastDr = {text:r.body, lang:DOCTOR};
     renderHeader();
     if(cfg.spkOn && (r.fromDoctor ? cfg.spkPt : cfg.spkDr)) await speak(r.body, dst, r.fromDoctor?"pt":"dr");
   }catch(e){
-    console.error(e);
+    if(myEpoch!==epoch) return;
     const s = e?.status;
     live("Anthropic: " + apiErrText(e));
     if(s===401 || s===400 || s===403) toast("翻訳できません: " + apiErrText(e), 7000);
@@ -734,10 +731,10 @@ function stopAuto(){
 let sttChain = Promise.resolve();
 function transcribeAndTranslate(blob){
   // transcribe in parallel but keep output order
-  const p = transcribe(blob);
+  const p = transcribe(blob), my = epoch;
   sttChain = sttChain.then(async ()=>{
     const text = await p.catch(e=>{ live("⚠ 音声認識エラー（下に詳細）"); $("drNote").textContent = "⚠ 音声認識エラー: " + e.message; toast("音声認識エラー: " + e.message, 8000); return null; });
-    if(text === null) return;
+    if(text === null || my!==epoch) return;
     if(text && !HALLU.test(text.trim())) { live("認識: " + text); await enqueue(text); }
     else live("（聞き取れませんでした。もう一度お話しください）");
   });
@@ -794,7 +791,9 @@ function startStd(who){
     live((srFinal + srInterim).trim() || "…");
   };
   sr.onerror = e => { if(e.error!=="no-speech" && e.error!=="aborted") toast("音声認識エラー: " + e.error); };
+  const myEp = epoch;
   sr.onend = () => {
+    if(myEp!==epoch){ recOn = null; sr = null; renderHeader(); return; }
     const text = (srFinal + srInterim).trim();
     const wasDr = recOn==="dr";
     recOn = null; sr = null; renderHeader();
@@ -810,7 +809,7 @@ function openSettings(){
   $("fallbackLang").value = cfg.fallbackLang;
   $("spkPt").checked = cfg.spkPt; $("spkDr").checked = cfg.spkDr;
   $("rate").value = cfg.rate; $("silence").value = String(cfg.silence);
-  $("listen").value = cfg.listen; $("sens").value = cfg.sens;
+  $("listen").value = cfg.listen; $("sens").value = cfg.sens; $("wipeMin").value = String(cfg.wipeMin);
   setModeSeg(cfg.mode);
   if(!$("setDlg").open) $("setDlg").showModal();
 }
@@ -825,7 +824,7 @@ $("setDlg").addEventListener("close", ()=>{
     kAnt:cleanKey($("kAnt").value), kOai:cleanKey($("kOai").value), sttModel:$("sttModel").value,
     dept:$("dept").value.trim(), fallbackLang:$("fallbackLang").value,
     spkPt:$("spkPt").checked, spkDr:$("spkDr").checked, rate:+$("rate").value, silence:+$("silence").value,
-    listen:$("listen").value, sens:$("sens").value
+    listen:$("listen").value, sens:$("sens").value, wipeMin:+$("wipeMin").value
   });
   if(pendingMode!==cfg.mode){ if(running) stopAuto(); if(recOn) sr?.stop(); cfg.mode = pendingMode; }
   saveCfg(); makeClient(); renderHeader();
@@ -873,7 +872,6 @@ $("cutBtn").onclick = ()=>{ if(running && rec){ const had = voiced > 0; cut(had)
 $("spkBtn").onclick = ()=>{ unlockAudio(); cfg.spkOn = !cfg.spkOn; saveCfg(); if(!cfg.spkOn) stopSpeak(); renderHeader(); toast(cfg.spkOn?"自動読み上げ ON":"自動読み上げ OFF"); };
 $("ptSay").onclick = ()=>replay("pt");
 $("drSay").onclick = ()=>replay("dr");
-$("log").addEventListener("click", e=>{ const b=e.target.closest(".rp"); if(!b) return; const t=turns[+b.dataset.i]; if(t){ unlockAudio(); speak(t.trans, t.dst); } });
 $("faceBtn").onclick = ()=>{ cfg.face = !cfg.face; saveCfg(); renderHeader(); };
 $("langChip").onclick = ()=>{ renderLangs(); $("langDlg").showModal(); };
 $("langGrid").addEventListener("click", e=>{
@@ -895,20 +893,48 @@ $("kbBtn").onclick = ()=>{ $("typeRow").classList.toggle("show"); if($("typeRow"
 $("typeRow").addEventListener("submit", e=>{ e.preventDefault(); unlockAudio(); const v=$("typeIn").value; $("typeIn").value=""; enqueue(v); });
 $("phrBtn").onclick = ()=>{ $("phrList").innerHTML = PHRASES.map((p,i)=>`<button type="button" data-i="${i}">${esc(p)}</button>`).join(""); $("phrDlg").showModal(); };
 $("phrList").addEventListener("click", e=>{ const b=e.target.closest("button"); if(!b) return; unlockAudio(); $("phrDlg").close(); enqueue(PHRASES[+b.dataset.i], true); });
-$("logBtn").onclick = ()=>{ renderLog(); $("logDlg").showModal(); };
-$("clearLog").onclick = ()=>{ turns.length = 0; renderLog(); toast("履歴を消去しました"); };
-$("copyLog").onclick = async ()=>{
-  const txt = turns.map(t=>`[${t.time}] ${t.fromDoctor?"医師":"患者"}（${L[t.src]?.j||t.src}）: ${t.orig}\n　→ ${t.trans}${t.note?`\n　※${t.note}`:""}`).join("\n");
-  try{ await navigator.clipboard.writeText(txt || ""); toast("コピーしました"); }catch{ toast("コピーできませんでした"); }
-};
+// ---------- privacy: wipe everything ----------
+const INIT = {ptWho:$("ptWho").textContent, ptBig:$("ptBig").textContent, drWho:$("drWho").textContent, get drBig(){ return drHint(); }};
+function drHint(){
+  if(cfg.mode==="std") return "「医師が話す」または患者側の「Tap to speak」を押して話してください。";
+  return cfg.listen==="ptt" ? "「タップして話す」を押して話し、終わったら「話し終わり」を押してください。言語は自動で判別されます。" : "「通訳を開始」を押して話してください。言語は自動で判別されます。";
+}
+// stop listening without sending what was being recorded
+function abortListening(){
+  if(running){ running = false; ptt = false; micPaused = false; closeMic(false); setSession("auto"); }
+  if(recOn){ try{ sr?.abort(); }catch{} recOn = null; }
+}
+function wipeAll(msg){
+  abortListening();
+  epoch++;                                   // in-flight transcriptions/translations are discarded
+  ctx.length = 0; lastPt = null; lastDr = null; panelFromDoctor = null;
+  stopSpeak();
+  for(const id of ["ptSmall","ptLangName","drSmall","drLang","drNote"]) $(id).textContent = "";
+  for(const id of ["ptWho","drWho"]) $(id).textContent = INIT[id];
+  for(const id of ["ptBig","drBig"]){ $(id).textContent = INIT[id]; $(id).classList.add("empty"); }
+  $("typeIn").value = ""; srFinal = ""; srInterim = "";
+  if(cfg.ptLang==="auto") curPt = null;
+  renderHeader();
+  live(msg || "消去しました");
+  lastActivity = Date.now();
+}
+$("wipeBtn").onclick = ()=>wipeAll("消去しました。次の方をどうぞ");
+// auto-wipe after the chosen idle time (not while someone is speaking or being read to)
+setInterval(()=>{
+  const idle = Date.now() - lastActivity;
+  if(!ctx.length && !lastPt && !lastDr) return;
+  if(running || recOn || speaking) { lastActivity = Date.now(); return; }
+  if(idle > (cfg.wipeMin||2)*60000) wipeAll("一定時間操作がなかったため会話を消去しました");
+}, 5000);
 document.addEventListener("pointerdown", ()=>{ if(running && actx && actx.state!=="running") actx.resume().catch(()=>{}); }, true);
-document.addEventListener("visibilitychange", ()=>{ if(document.hidden && running) stopAuto(); });
+document.addEventListener("visibilitychange", ()=>{ if(document.hidden) wipeAll("アプリを離れたため会話を消去しました"); });
+addEventListener("pagehide", ()=>wipeAll());
 if("speechSynthesis" in window){ speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = ()=>speechSynthesis.getVoices(); }
 
 // ---------- boot ----------
 renderLangs(); makeClient(); renderHeader();
 $("ver").textContent = APP_VER;
-if(cfg.mode==="std"){ $("drBig").textContent = "「医師が話す」または患者側の「Tap to speak」を押して話してください。"; }
+$("drBig").textContent = drHint();
 if(!cfg.kAnt) setTimeout(openSettings, 300);
 if("serviceWorker" in navigator && location.protocol==="https:") navigator.serviceWorker.register("sw.js").catch(()=>{});
 }
