@@ -78,6 +78,11 @@ body.face #patient{transform:rotate(180deg)}
 #patient .say{background:rgba(255,255,255,.18);color:#fff}
 #doctor .say{background:var(--chip);align-self:flex-start}
 .say.on{background:var(--acc)!important;color:#fff!important}
+.modes{display:flex;justify-content:center;gap:0;margin:-2px auto 0;border:1px solid var(--line);border-radius:999px;overflow:hidden;width:max-content}
+.modes button{border:0;background:transparent;color:var(--mute);font:inherit;font-size:13px;padding:5px 12px}
+.modes button.sel{background:var(--ink,#111);color:#fff}
+.ptlisten{font-size:18px;font-weight:600;opacity:.95;padding:8px 14px;border-radius:999px;background:rgba(255,255,255,.18)}
+.ptlisten.hear{background:rgba(255,255,255,.35)}
 .ptrow{display:flex;gap:10px;justify-content:center;align-items:center;flex-wrap:wrap}
 #spkBtn[aria-pressed=false]{opacity:.45}
 #spkBtn[aria-pressed=false] .w{display:none}
@@ -153,12 +158,16 @@ label.c input{width:22px;height:22px}
     <div class="small" id="ptSmall"></div>
     <div class="ptrow">
       <button class="say" id="ptSay" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg><span>Listen again</span></button>
+      <div class="ptlisten" id="ptListen" hidden></div>
       <button class="ptbtn" id="ptMic" hidden><span>●</span><span id="ptMicTxt">Tap to speak</span></button>
     </div>
   </section>
 
   <section id="bar" aria-label="操作">
     <div id="live">準備できました</div>
+    <div class="modes" id="modes" role="group" aria-label="聞き取り方">
+      <button type="button" data-l="vad">会話モード（自動）</button><button type="button" data-l="ptt">タップして話す</button>
+    </div>
     <div id="meter" hidden title="マイク入力レベル"><i></i></div>
     <div class="row">
       <button class="tool" id="phrBtn" aria-label="定型文"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>定型文</button>
@@ -226,8 +235,8 @@ label.c input{width:22px;height:22px}
       <label class="f">読み上げ速度 <input id="rate" type="range" min="0.6" max="1.3" step="0.05"></label>
       <label class="f">聞き取り方（自動モード）
         <select id="listen">
-          <option value="ptt">タップして話す（話す前後にボタンをタップ・雑音に強い）</option>
-          <option value="vad">ハンズフリー（話し終わりを自動検出・静かな部屋向け）</option>
+          <option value="vad">会話モード（話し終わりを自動で検出して交互に通訳）</option>
+          <option value="ptt">タップして話す（毎回ボタンを押す・騒がしい場所向け）</option>
         </select>
       </label>
       <label class="f">話し声の感度（ハンズフリー時）
@@ -314,7 +323,7 @@ const LANGS = [
 ];
 const L = Object.fromEntries(LANGS.map(([c,n,j,loc])=>[c,{n,j,loc}]));
 const DOCTOR = "ja";
-const APP_VER = "v12（12/18）";
+const APP_VER = "v13（12/18）";
 const PHRASES = [
   "こんにちは。担当医です。今日はどうされましたか？",
   "その症状はいつからありますか？",
@@ -345,11 +354,12 @@ const store = {
 };
 const cfg = Object.assign({
   mode:"auto", kAnt:"", kOai:"", sttModel:"gpt-4o-transcribe", dept:"",
-  fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, listen:"ptt", sens:"normal", wipeSec:60, ptLang:"auto", face:false
+  fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, listen:"vad", sens:"normal", wipeSec:60, ptLang:"auto", face:false
 }, store.get("cfg",{}));
 if(!(cfg.v>=4)){ cfg.wipeSec = 60; delete cfg.wipeMin; cfg.v = Math.max(cfg.v||0,4); store.set("cfg",cfg); } // v4: seconds-based auto-wipe
 if(!(cfg.v>=3)){ cfg.listen = "ptt"; cfg.sens = "normal"; cfg.v = Math.max(cfg.v||0,3); store.set("cfg",cfg); } // v3: tap-to-talk default (noise)
 if(!(cfg.v>=2)){ cfg.spkDr = true; cfg.spkOn = true; cfg.v = Math.max(cfg.v||0,2); store.set("cfg",cfg); } // v2: read-aloud on by default
+if(!(cfg.v>=5)){ cfg.listen = "vad"; cfg.v = 5; store.set("cfg",cfg); } // v5: conversation mode (hands-free back-and-forth) by default
 cfg.kAnt = cleanKey(cfg.kAnt); cfg.kOai = cleanKey(cfg.kOai);
 let curPt = cfg.ptLang==="auto" ? null : cfg.ptLang; // detected/selected patient language
 // Short-lived context for the translator only: the last few utterances, in memory, never saved or shown.
@@ -392,6 +402,15 @@ function makeClient(){
   client = cfg.kAnt ? new Anthropic({apiKey:cfg.kAnt, dangerouslyAllowBrowser:true}) : null;
 }
 
+// Patient-side status in conversation mode: tells the patient when it is their turn
+function setPtListen(){
+  const el = $("ptListen"); if(!el) return;
+  const on = running && !ptt && cfg.mode!=="std" && !!media && !speaking;
+  el.hidden = !on;
+  if(!on) return;
+  el.textContent = hadSpeech ? "🎙 Listening…" : "🎙 Please speak";
+  el.classList.toggle("hear", !!hadSpeech);
+}
 // ---------- UI rendering ----------
 function renderHeader(){
   const code = curPt || cfg.ptLang;
@@ -401,7 +420,10 @@ function renderHeader(){
   const std = cfg.mode==="std";
   const ptPtt = !std && cfg.listen==="ptt";
   $("ptMic").hidden = !(std || ptPtt);
-  $("mainTxt").textContent = std ? (recOn==="dr" ? "聞き取り中…（タップで終了）" : "医師が話す（日本語）") : (cfg.listen==="ptt" ? (running ? "話し終わり" : "タップして話す") : (running ? "停止" : "通訳を開始"));
+  $("mainTxt").textContent = std ? (recOn==="dr" ? "聞き取り中…（タップで終了）" : "医師が話す（日本語）") : (cfg.listen==="ptt" ? (running ? "話し終わり" : "タップして話す") : (running ? "会話を終了" : "会話を開始"));
+  $("modes").hidden = std;
+  document.querySelectorAll("#modes button").forEach(b=>b.classList.toggle("sel", b.dataset.l===cfg.listen));
+  setPtListen();
   const ptOn = recOn==="pt" || (ptPtt && running && pttWho==="pt");
   $("ptMicTxt").textContent = ptOn ? "Listening… tap when finished" : "Tap to speak" + (curPt && curPt!=="en" ? " · " + L[curPt].n : "");
   $("ptMic").classList.toggle("on", ptOn);
@@ -565,7 +587,7 @@ function speak(text, code, who){
     if(running && media){ micPaused = true; closeMic(); }
     setSession("playback");
     let u;
-    try{ u = new SpeechSynthesisUtterance(text); u.lang = loc; u.rate = cfg.rate; }catch{ setSession("auto"); if(running && micPaused){ micPaused=false; openMic().catch(()=>{}); } res(); return; }
+    try{ u = new SpeechSynthesisUtterance(text); u.lang = loc; u.rate = cfg.rate; }catch{ setSession("auto"); if(running && micPaused){ micPaused=false; openMic(true).catch(()=>{}); } res(); return; }
     try{ if(v) u.voice = v; }catch{}
     speaking = true; sayWho = who || null; renderHeader();
     const prev = $("live").textContent; live("🔊 読み上げ中…");
@@ -573,7 +595,7 @@ function speak(text, code, who){
     const done = ()=>{ if(fin) return; fin = true; setTimeout(async ()=>{
       speaking = false; sayWho = null; renderHeader(); setSession("auto");
       if($("live").textContent==="🔊 読み上げ中…") live(prev);
-      if(running && micPaused){ micPaused = false; try{ await openMic(); }catch{ toast("マイクを再開できませんでした"); stopAuto(); } }
+      if(running && micPaused){ micPaused = false; try{ await openMic(true); if(!ptt) live("🎙 聞き取り中… 相手の方どうぞ"); }catch{ toast("マイクを再開できませんでした"); stopAuto(); } }
       res();
     }, 300); };
     u.onend = done; u.onerror = done;
@@ -616,7 +638,7 @@ const BUF = 4096;
 function newRecorder(){
   rec = true;
   segBufs = preroll; preroll = [];       // keep a little audio from just before speech started
-  segStart = performance.now(); voiced = 0; hadSpeech = false;
+  segStart = performance.now(); voiced = 0; hadSpeech = false; setPtListen();
 }
 function cut(send){
   if(!rec) return;
@@ -645,7 +667,7 @@ function encodeWav(bufs, inRate){
   blob.seconds = len/inRate;
   return blob;
 }
-async function openMic(){
+async function openMic(resume){
   media = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
   setSession("play-and-record");
   ensureCtx();
@@ -660,7 +682,7 @@ async function openMic(){
   sink = actx.createGain(); sink.gain.value = 0;   // the processor only runs while connected to the output
   srcNode.connect(proc); proc.connect(sink); sink.connect(actx.destination);
   try{ await actx.resume(); }catch{}
-  peak = 0; openedAt = performance.now(); floor = 0.005; hist.length = 0;
+  peak = 0; openedAt = performance.now(); if(!resume){ floor = 0.005; hist.length = 0; }
   $("meter").hidden = false;
   newRecorder();
   const buf = new Float32Array(analyser.fftSize);
@@ -684,10 +706,10 @@ async function openMic(){
     const isVoice = rms > Math.max(S.min, floor*S.mul + S.add);
     $("main").classList.toggle("voice", isVoice);
     if(ptt){ if(isVoice){ voiced++; lastVoice = now; } if(now - segStart > 60000) pttStop(); return; }
-    if(isVoice){ voiced++; lastVoice = now; if(voiced>=S.frames && !hadSpeech){ hadSpeech = true; live("🎙 話し声を検出しています…"); } }
+    if(isVoice){ voiced++; lastVoice = now; if(voiced>=S.frames && !hadSpeech){ hadSpeech = true; live("🎙 話し声を検出しています…"); setPtListen(); } }
     const silence = now - lastVoice;
     if(hadSpeech && silence > cfg.silence) cut(true);
-    else if(hadSpeech && now - segStart > 15000) cut(true);
+    else if(hadSpeech && now - segStart > 30000) cut(true);
     else if(!hadSpeech && now - segStart > 8000) cut(false);
   }, 50);
 }
@@ -708,7 +730,7 @@ async function startAuto(){
   running = true; micPaused = false; warnedSilent = false; renderHeader();
   try{ await openMic(); }
   catch(e){ running = false; renderHeader(); toast("マイクを使用できません。Safariの設定でマイクを許可してください",4000); return; }
-  live("聞き取り中… 医師・患者どちらが話しても大丈夫です");
+  live("🎙 会話モード：医師・患者どちらからでも話してください（ボタン操作は不要です）");
 }
 async function pttStart(who){
   if(!cfg.kOai){ openSettings(); toast("自動モードには OpenAI APIキーが必要です（または標準モードへ）",4000); return; }
@@ -900,6 +922,12 @@ $("main").onclick = ()=>{
   ptt = false;
   running ? stopAuto() : startAuto();
 };
+$("modes").addEventListener("click", e=>{
+  const b = e.target.closest("button"); if(!b || b.dataset.l===cfg.listen) return;
+  if(running){ ptt ? pttStop() : stopAuto(); }
+  cfg.listen = b.dataset.l; saveCfg(); renderHeader();
+  live(cfg.listen==="vad" ? "会話モード：「会話を開始」を押すと、あとは交互に話すだけです" : "タップモード：話す前後にボタンを押してください");
+});
 $("ptMic").onclick = ()=>{
   unlockAudio();
   if(cfg.mode==="std") return startStd("pt");
@@ -914,7 +942,7 @@ $("phrList").addEventListener("click", e=>{ const b=e.target.closest("button"); 
 const INIT = {ptWho:$("ptWho").textContent, ptBig:$("ptBig").textContent, drWho:$("drWho").textContent, get drBig(){ return drHint(); }};
 function drHint(){
   if(cfg.mode==="std") return "「医師が話す」または患者側の「Tap to speak」を押して話してください。";
-  return cfg.listen==="ptt" ? "「タップして話す」を押して話し、終わったら「話し終わり」を押してください。言語は自動で判別されます。" : "「通訳を開始」を押して話してください。言語は自動で判別されます。";
+  return cfg.listen==="ptt" ? "「タップして話す」を押して話し、終わったら「話し終わり」を押してください。言語は自動で判別されます。" : "「会話を開始」を押したら、あとはボタン操作なしで医師・患者が交互に話すだけです。話し終わると自動で翻訳・読み上げし、続けて相手の発言を聞き取ります。";
 }
 // stop listening without sending what was being recorded
 function abortListening(){
