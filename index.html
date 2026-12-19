@@ -232,6 +232,12 @@ label.c input{width:22px;height:22px}
       <div class="warn">画面右上の🔊で自動読み上げ全体を ON/OFF できます。下の2つで、どちら向けの翻訳を自動で読み上げるかを選べます。各画面の「読み上げ」ボタンでいつでも聞き直せます。</div>
       <label class="c"><input type="checkbox" id="spkPt"> 医師の発言の翻訳を読み上げる（患者向け）</label>
       <label class="c"><input type="checkbox" id="spkDr"> 患者の発言の翻訳（日本語）を読み上げる</label>
+      <label class="f">読み上げの声
+        <select id="tts">
+          <option value="openai">OpenAIの音声（自然な発音・消音モードでも鳴る）</option>
+          <option value="ios">iPhone内蔵の音声（無料・消音モードでは鳴らないことがあります）</option>
+        </select>
+      </label>
       <label class="f">読み上げ速度 <input id="rate" type="range" min="0.6" max="1.3" step="0.05"></label>
       <label class="f">聞き取り方（自動モード）
         <select id="listen">
@@ -323,7 +329,7 @@ const LANGS = [
 ];
 const L = Object.fromEntries(LANGS.map(([c,n,j,loc])=>[c,{n,j,loc}]));
 const DOCTOR = "ja";
-const APP_VER = "v13（12/18）";
+const APP_VER = "v14（12/19）";
 const PHRASES = [
   "こんにちは。担当医です。今日はどうされましたか？",
   "その症状はいつからありますか？",
@@ -353,7 +359,7 @@ const store = {
   set(k,v){try{localStorage.setItem("mi_"+k,JSON.stringify(v))}catch{}}
 };
 const cfg = Object.assign({
-  mode:"auto", kAnt:"", kOai:"", sttModel:"gpt-4o-transcribe", dept:"",
+  mode:"auto", tts:"openai", kAnt:"", kOai:"", sttModel:"gpt-4o-transcribe", dept:"",
   fallbackLang:"en", spkPt:true, spkDr:true, spkOn:true, rate:0.95, silence:900, listen:"vad", sens:"normal", wipeSec:60, ptLang:"auto", face:false
 }, store.get("cfg",{}));
 if(!(cfg.v>=4)){ cfg.wipeSec = 60; delete cfg.wipeMin; cfg.v = Math.max(cfg.v||0,4); store.set("cfg",cfg); } // v4: seconds-based auto-wipe
@@ -572,40 +578,93 @@ function pickVoice(loc){
   return { list: vs, v: m.find(v=>v.lang.replace("_","-")===loc && /premium|enhanced|拡張/i.test(v.name)) || m.find(v=>v.lang.replace("_","-")===loc) || m[0] };
 }
 function setSession(t){ try{ if(navigator.audioSession) navigator.audioSession.type = t; }catch{} }
-function stopSpeak(){ try{ speechSynthesis.cancel(); }catch{} }
-// Speak a translation. While the mic is open, iPhone routes sound to the quiet earpiece and the mic would
-// hear the speech, so auto mode closes the mic for the reading and reopens it afterwards.
-function speak(text, code, who){
-  return new Promise(async res=>{
-    if(!("speechSynthesis" in window) || !text){ res(); return; }
+// An <audio> element plays even when the iPhone's ring/silent switch is on; the built-in speech voice may not.
+const player = new Audio(); player.setAttribute("playsinline", ""); player.preload = "auto";
+let endPlayer = null, playerUnlocked = false, silentUrl = null, speakId = 0, warnedTts = false;
+const useOpenAiTts = () => cfg.tts!=="ios" && !!cfg.kOai;
+function stopSpeak(){
+  try{ speechSynthesis.cancel(); }catch{}
+  try{ player.pause(); }catch{}
+  endPlayer?.(false);
+}
+async function ttsAudio(text, code){
+  const pace = cfg.rate < 0.9 ? " Speak slowly." : cfg.rate < 1 ? " Speak at a slightly slow pace." : cfg.rate > 1.1 ? " Speak at a brisk pace." : "";
+  const r = await fetch("https://api.openai.com/v1/audio/speech", {method:"POST",
+    headers:{Authorization:"Bearer "+cfg.kOai, "Content-Type":"application/json"},
+    body: JSON.stringify({model:"gpt-4o-mini-tts", voice:"coral", input:text, response_format:"mp3",
+      instructions:`Read this in ${L[code]?.n || code} as a calm, warm, clear medical interpreter.${pace}`})});
+  if(!r.ok) throw new Error("HTTP " + r.status);
+  return URL.createObjectURL(await r.blob());
+}
+function playUrl(url, text){
+  return new Promise(res=>{
+    let fin = false;
+    const end = ok=>{ if(fin) return; fin = true; endPlayer = null; player.onended = player.onerror = null; clearTimeout(cap); try{ URL.revokeObjectURL(url); }catch{} res(ok); };
+    endPlayer = end;
+    player.onended = ()=>end(true); player.onerror = ()=>end(false);
+    const cap = setTimeout(()=>end(true), 8000 + text.length*220);
+    try{ player.src = url; const p = player.play(); if(p) p.catch(()=>end(false)); }catch{ end(false); }
+  });
+}
+function sysSpeak(text, code){
+  return new Promise(res=>{
+    if(!("speechSynthesis" in window)){ res(); return; }
     const loc = L[code]?.loc || code;
     const {list, v} = pickVoice(loc);
     if(!v && list.length && !warnedVoice.has(code)){
       warnedVoice.add(code);
       toast(`${L[code]?.j||code}の読み上げ音声がこのiPhoneにありません。設定 > アクセシビリティ > 読み上げコンテンツ > 声 から追加できます`, 7000);
     }
+    let u;
+    try{ u = new SpeechSynthesisUtterance(text); u.lang = loc; u.rate = cfg.rate; }catch{ res(); return; }
+    try{ if(v) u.voice = v; }catch{}
+    let fin = false;
+    const done = ()=>{ if(fin) return; fin = true; endPlayer = null; res(); };
+    endPlayer = done;
+    u.onend = done; u.onerror = done;
+    try{ speechSynthesis.cancel(); speechSynthesis.speak(u); }catch{ done(); }
+    // safety net: iOS sometimes never fires onend
+    setTimeout(()=>{ if(!speechSynthesis.speaking && !speechSynthesis.pending) done(); }, 1500 + text.length*180);
+    setTimeout(done, 20000 + text.length*300);
+  });
+}
+// Speak a translation. The microphone is paused for the reading (so it does not hear the phone, and the
+// sound comes out of the loudspeaker at full volume) and resumes afterwards without asking permission again.
+function speak(text, code, who){
+  return new Promise(async res=>{
+    if(!text){ res(); return; }
+    stopSpeak();
+    const my = ++speakId;
     if(running && media){ micPaused = true; closeMic(); }
     setSession("playback");
-    let u;
-    try{ u = new SpeechSynthesisUtterance(text); u.lang = loc; u.rate = cfg.rate; }catch{ setSession("auto"); if(running && micPaused){ micPaused=false; openMic(true).catch(()=>{}); } res(); return; }
-    try{ if(v) u.voice = v; }catch{}
     speaking = true; sayWho = who || null; renderHeader();
     const prev = $("live").textContent; live("🔊 読み上げ中…");
-    let fin = false;
-    const done = ()=>{ if(fin) return; fin = true; setTimeout(async ()=>{
-      speaking = false; sayWho = null; renderHeader(); setSession("auto");
+    let ok = false;
+    if(useOpenAiTts()){
+      try{ const url = await ttsAudio(text, code); ok = my===speakId ? await playUrl(url, text) : true; }
+      catch(e){ ok = false; }
+      if(!ok && my===speakId && !warnedTts){ warnedTts = true; toast("OpenAIの音声で読み上げできなかったため、iPhoneの音声で読み上げます（消音モードでは鳴らないことがあります）", 6000); }
+    }
+    if(!ok && my===speakId) await sysSpeak(text, code);
+    setTimeout(async ()=>{
+      if(my!==speakId){ res(); return; }   // a newer reading took over
+      speaking = false; sayWho = null; renderHeader(); setSession(running ? "play-and-record" : "auto");
       if($("live").textContent==="🔊 読み上げ中…") live(prev);
       if(running && micPaused){ micPaused = false; try{ await openMic(true); if(!ptt) live("🎙 聞き取り中… 相手の方どうぞ"); }catch{ toast("マイクを再開できませんでした"); stopAuto(); } }
       res();
-    }, 300); };
-    u.onend = done; u.onerror = done;
-    try{ stopSpeak(); speechSynthesis.speak(u); }catch{ done(); }
-    // safety net: iOS sometimes never fires onend
-    setTimeout(()=>{ if(!speechSynthesis.speaking && !speechSynthesis.pending) done(); }, 1500 + text.length*180);
+    }, 250);
   });
 }
 function unlockAudio(){
-  try{ const u = new SpeechSynthesisUtterance(" "); u.volume = 0; speechSynthesis.speak(u); }catch{}
+  // must run inside a tap: lets later readings start on their own
+  if(!playerUnlocked){
+    try{
+      if(!silentUrl) silentUrl = URL.createObjectURL(encodeWav([new Float32Array(1600)], 16000));
+      player.src = silentUrl; playerUnlocked = true;
+      const p = player.play(); if(p) p.catch(()=>{ playerUnlocked = false; });
+    }catch{ playerUnlocked = false; }
+  }
+  if(!useOpenAiTts()){ try{ const u = new SpeechSynthesisUtterance(" "); u.volume = 0; speechSynthesis.speak(u); }catch{} }
 }
 function replay(who){
   unlockAudio();
@@ -626,7 +685,8 @@ function ensureCtx(){
 }
 let running = false, media = null, actx = null, analyser = null, rec = null, chunks = [], timer = null;
 let segStart = 0, voiced = 0, lastVoice = 0, hadSpeech = false, floor = 0.01;
-const SENS = { low:{min:0.02,mul:3.5,add:0.006,frames:8}, normal:{min:0.01,mul:2.8,add:0.004,frames:6}, high:{min:0.005,mul:2.2,add:0.003,frames:4} };
+const SENS = { low:{min:0.014,mul:3.2,add:0.005,frames:7}, normal:{min:0.006,mul:2.5,add:0.003,frames:5}, high:{min:0.003,mul:2.0,add:0.002,frames:3} };
+let segPeak = 0, smooth = 0, lastHeard = 0;
 let ptt = false, pttWho = null; // who pressed tap-to-talk: "pt" (patient button), "dr" (main button)
 const hist = []; // recent loudness, to learn the room's background noise
 function noiseFloor(){ if(hist.length < 20) return 0.004; const a = [...hist].sort((x,y)=>x-y); return a[Math.floor(a.length*0.15)]; }
@@ -638,7 +698,7 @@ const BUF = 4096;
 function newRecorder(){
   rec = true;
   segBufs = preroll; preroll = [];       // keep a little audio from just before speech started
-  segStart = performance.now(); voiced = 0; hadSpeech = false; setPtListen();
+  segStart = performance.now(); voiced = 0; hadSpeech = false; segPeak = 0; setPtListen();
 }
 function cut(send){
   if(!rec) return;
@@ -667,8 +727,22 @@ function encodeWav(bufs, inRate){
   blob.seconds = len/inRate;
   return blob;
 }
+// iPhone asks for microphone permission again whenever a stopped microphone is reopened after a while.
+// So the microphone stream is obtained once and kept (paused, not recording) until the app is closed or
+// sent to the background, or has been idle for 10 minutes.
+let stream = null, micIdleSince = 0;
+async function getStream(){
+  if(stream && stream.getAudioTracks().some(t=>t.readyState==="live")){
+    stream.getAudioTracks().forEach(t=>t.enabled = true);
+    return stream;
+  }
+  stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  return stream;
+}
+function releaseMic(){ try{ stream?.getTracks().forEach(t=>t.stop()); }catch{} stream = null; }
+setInterval(()=>{ if(stream && !running && !micPaused && Date.now() - micIdleSince > 10*60*1000) releaseMic(); }, 30000);
 async function openMic(resume){
-  media = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  media = await getStream();
   setSession("play-and-record");
   ensureCtx();
   srcNode = actx.createMediaStreamSource(media);
@@ -682,7 +756,7 @@ async function openMic(resume){
   sink = actx.createGain(); sink.gain.value = 0;   // the processor only runs while connected to the output
   srcNode.connect(proc); proc.connect(sink); sink.connect(actx.destination);
   try{ await actx.resume(); }catch{}
-  peak = 0; openedAt = performance.now(); if(!resume){ floor = 0.005; hist.length = 0; }
+  peak = 0; smooth = 0; openedAt = performance.now(); lastHeard = openedAt; if(!resume){ floor = 0.005; hist.length = 0; }
   $("meter").hidden = false;
   newRecorder();
   const buf = new Float32Array(analyser.fftSize);
@@ -699,25 +773,33 @@ async function openMic(resume){
       warnedSilent = true;
       live("⚠ マイクの音が届いていません。画面をタップするか、一度停止して再開してください");
     }
-    if(speaking || speechSynthesis.speaking){ if(hadSpeech||now-segStart>500) cut(false); return; }
+    if(speaking){ if(hadSpeech||now-segStart>500) cut(false); return; }
     hist.push(rms); if(hist.length > 100) hist.shift();   // last 5 s
     floor = noiseFloor();
     const S = SENS[cfg.sens] || SENS.normal;
-    const isVoice = rms > Math.max(S.min, floor*S.mul + S.add);
+    smooth = smooth*0.5 + rms*0.5;
+    const onThr = Math.max(S.min, floor*S.mul + S.add);
+    const isVoice = smooth > onThr;
     $("main").classList.toggle("voice", isVoice);
     if(ptt){ if(isVoice){ voiced++; lastVoice = now; } if(now - segStart > 60000) pttStop(); return; }
-    if(isVoice){ voiced++; lastVoice = now; if(voiced>=S.frames && !hadSpeech){ hadSpeech = true; live("🎙 話し声を検出しています…"); setPtListen(); } }
+    if(isVoice){ voiced++; segPeak = Math.max(segPeak, smooth); if(!hadSpeech) lastVoice = now;
+      if(voiced>=S.frames && !hadSpeech){ hadSpeech = true; lastHeard = now; live("🎙 話し声を検出しています…（話し終わると自動で翻訳）"); setPtListen(); } }
+    // once speech started, a pause counts as "finished" when the level falls well below that speaker's voice,
+    // even if the room is not completely quiet (air conditioning, PCs, voices in the corridor)
+    if(hadSpeech && smooth > Math.max(onThr*0.9, segPeak*0.25)) lastVoice = now;
     const silence = now - lastVoice;
     if(hadSpeech && silence > cfg.silence) cut(true);
-    else if(hadSpeech && now - segStart > 30000) cut(true);
+    else if(hadSpeech && now - segStart > 20000) cut(true);
     else if(!hadSpeech && now - segStart > 8000) cut(false);
+    if(!hadSpeech && !busy && now - lastHeard > 25000){ lastHeard = now; live("⚠ 話し声を検出できていません。スマホに近づいて話すか、設定の「話し声の感度」を「高」にしてください"); }
   }, 50);
 }
 function closeMic(send){
   clearInterval(timer); timer = null;
   const m = media; media = null;          // so cut() does not start a new recorder
   if(rec) cut(!!send && hadSpeech);
-  m?.getTracks().forEach(t=>t.stop());
+  m?.getAudioTracks().forEach(t=>t.enabled = false);   // paused, not released (see getStream)
+  micIdleSince = Date.now();
   try{ srcNode?.disconnect(); proc?.disconnect(); sink?.disconnect(); }catch{}
   if(proc) proc.onaudioprocess = null;
   srcNode = null; analyser = null; proc = null; sink = null; preroll = [];
@@ -842,7 +924,7 @@ function openSettings(){
   $("sttModel").value = cfg.sttModel; $("dept").value = cfg.dept;
   $("fallbackLang").value = cfg.fallbackLang;
   $("spkPt").checked = cfg.spkPt; $("spkDr").checked = cfg.spkDr;
-  $("rate").value = cfg.rate; $("silence").value = String(cfg.silence);
+  $("tts").value = cfg.tts || "openai"; $("rate").value = cfg.rate; $("silence").value = String(cfg.silence);
   $("listen").value = cfg.listen; $("sens").value = cfg.sens; $("wipeSec").value = String(cfg.wipeSec);
   setModeSeg(cfg.mode);
   if(!$("setDlg").open) $("setDlg").showModal();
@@ -857,10 +939,10 @@ $("setDlg").addEventListener("close", ()=>{
   Object.assign(cfg, {
     kAnt:cleanKey($("kAnt").value), kOai:cleanKey($("kOai").value), sttModel:$("sttModel").value,
     dept:$("dept").value.trim(), fallbackLang:$("fallbackLang").value,
-    spkPt:$("spkPt").checked, spkDr:$("spkDr").checked, rate:+$("rate").value, silence:+$("silence").value,
+    spkPt:$("spkPt").checked, spkDr:$("spkDr").checked, tts:$("tts").value, rate:+$("rate").value, silence:+$("silence").value,
     listen:$("listen").value, sens:$("sens").value, wipeSec:+$("wipeSec").value
   });
-  if(pendingMode!==cfg.mode){ if(running) stopAuto(); if(recOn) sr?.stop(); cfg.mode = pendingMode; }
+  if(pendingMode!==cfg.mode){ if(running) stopAuto(); if(recOn) sr?.stop(); cfg.mode = pendingMode; if(cfg.mode==="std") releaseMic(); }
   saveCfg(); makeClient(); renderHeader();
   if(cfg.kOai.startsWith("sk-ant")) toast("⚠ OpenAI欄にAnthropicのキーが入っています。OpenAIのキーを入れてください", 8000);
   else if(cfg.kAnt && !cfg.kAnt.startsWith("sk-ant")) toast("⚠ Anthropic欄のキーの形式が違います（sk-ant-… で始まるはずです）", 8000);
@@ -975,8 +1057,8 @@ setInterval(()=>{
   $("wipeIn").textContent = `🕒 ${left}秒後に自動消去`;
 }, 1000);
 document.addEventListener("pointerdown", ()=>{ if(running && actx && actx.state!=="running") actx.resume().catch(()=>{}); }, true);
-document.addEventListener("visibilitychange", ()=>{ if(document.hidden) wipeAll("アプリを離れたため会話を消去しました"); });
-addEventListener("pagehide", ()=>wipeAll());
+document.addEventListener("visibilitychange", ()=>{ if(document.hidden){ wipeAll("アプリを離れたため会話を消去しました"); releaseMic(); } });
+addEventListener("pagehide", ()=>{ wipeAll(); releaseMic(); });
 if("speechSynthesis" in window){ speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = ()=>speechSynthesis.getVoices(); }
 
 // ---------- boot ----------
